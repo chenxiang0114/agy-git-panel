@@ -24,8 +24,14 @@ npm test
 软链到 Antigravity 插件目录：
 
 ```bash
-ln -sfn /Users/chenbiao/Documents/MyCode/agy-git-panel ~/.gemini/config/plugins/agy-git-panel
+ln -sfn "$(pwd)" ~/.gemini/config/plugins/agy-git-panel
 ```
+
+## 使用方式
+
+- 右侧边栏点击 **`+` → `Git Panel`**
+- 左侧全局侧栏点击 **`Git Panel`** 图标
+- 在任意项目对话中输入 **`/git`** 直接在右侧边栏弹出并锁定当前项目仓库
 
 ## 致谢
 
