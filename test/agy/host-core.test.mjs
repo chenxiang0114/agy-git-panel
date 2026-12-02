@@ -523,11 +523,21 @@ describe('bin/hook-workspace.mjs', () => {
     assert.equal(JSON.parse(readFileSync(join(dataDir, 'active-workspace.json'), 'utf8')).workspace, ws)
   })
 
-  test('AGY_GIT_PANEL_SUGGEST=1 → exits 0 and writes nothing', () => {
+  test('AGY_GIT_PANEL_SUGGEST=1 → exits 0, outputs {}, and writes nothing', () => {
     const dataDir = join(tempDir(), 'plugin-data')
     const res = runHook({ cwd: tempDir() }, { PLUGIN_DATA: dataDir, AGY_GIT_PANEL_SUGGEST: '1' })
     assert.equal(res.status, 0)
+    assert.deepEqual(JSON.parse(res.stdout), {})
     assert.equal(existsSync(dataDir), false)
+  })
+
+  test('reads Antigravity workspacePaths[0] and outputs {}', () => {
+    const dataDir = tempDir()
+    const ws = tempDir()
+    const res = runHook({ conversationId: 'c1', workspacePaths: [ws] }, { PLUGIN_DATA: dataDir })
+    assert.equal(res.status, 0)
+    assert.deepEqual(JSON.parse(res.stdout), {})
+    assert.equal(JSON.parse(readFileSync(join(dataDir, 'active-workspace.json'), 'utf8')).workspace, ws)
   })
 
   test('rejects /, home and plugin dir; tolerates garbage stdin', () => {

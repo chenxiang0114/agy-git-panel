@@ -254,11 +254,11 @@ export function createAgyGitServer(opts: AgyGitServerOptions): AgyGitServer {
   )
 
   // ── lazy roots/list ───────────────────────────────────────────────────
-  let rootsQueried = false
+  let rootsCheckedAt = 0
   let rootsCache: string[] = []
   const queryRoots = async (): Promise<string[]> => {
-    if (rootsQueried) return rootsCache
-    rootsQueried = true
+    if (rootsCache.length > 0 || Date.now() - rootsCheckedAt < 2000) return rootsCache
+    rootsCheckedAt = Date.now()
     const caps = server.server.getClientCapabilities()
     if (caps?.roots === undefined) return rootsCache
     try {
@@ -271,7 +271,7 @@ export function createAgyGitServer(opts: AgyGitServerOptions): AgyGitServer {
   }
   const cachedRoots = async (): Promise<string[]> => rootsCache
   server.server.setNotificationHandler(RootsListChangedNotificationSchema, () => {
-    rootsQueried = false
+    rootsCheckedAt = 0
     rootsCache = []
   })
 

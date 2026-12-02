@@ -247,7 +247,21 @@ function Root({ app, ctx, bridge, t, initial, setCurrentWorkspace, registerBoots
     }
     setRecent(res.recentWorkspaces)
     setView((prev) => (prev.workspace === res.workspace ? { ...prev, pinned: res.pinned } : prev))
-  }, [bridge])
+    if (!res.pinned) {
+      try {
+        const state = await bridge.getState('interactive')
+        if (state.activeWorkspace !== '' && state.activeWorkspace !== res.workspace) {
+          const switched = await bridge.setWorkspace(state.activeWorkspace)
+          if (switched.ok) {
+            setRecent(switched.recentWorkspaces)
+            adopt({ workspace: switched.workspace, source: 'hook', pinned: false })
+          }
+        }
+      } catch {
+        // Ignore follow lookup errors when unpinning
+      }
+    }
+  }, [adopt, bridge])
 
   // A later `git_panel_open` (the agent driving the open pane) updates the view.
   useEffect(() => {
@@ -282,20 +296,27 @@ function Root({ app, ctx, bridge, t, initial, setCurrentWorkspace, registerBoots
       if (!alive || active === '') return
       const current = viewRef.current
       const changed = lastSeen !== undefined && active !== lastSeen
-      const adoptEmpty = current.workspace === ''
+      const adoptFallback = current.workspace === '' || current.source === 'recent'
       lastSeen = active
-      if ((changed || adoptEmpty) && active !== current.workspace && !current.pinned) {
+      if ((changed || adoptFallback) && active !== current.workspace && !current.pinned) {
         const res = await bridge.setWorkspace(active)
         if (!alive || !res.ok) return
         setRecent(res.recentWorkspaces)
         adopt({ workspace: res.workspace, source: 'hook', pinned: false })
       }
     }
+    const onVisible = (): void => {
+      if (typeof document === 'undefined' || document.visibilityState !== 'hidden') void tick()
+    }
     void tick()
     const timer = setInterval(() => { void tick() }, FOLLOW_INTERVAL_MS)
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible)
+    if (typeof window !== 'undefined') window.addEventListener('focus', onVisible)
     return () => {
       alive = false
       clearInterval(timer)
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible)
+      if (typeof window !== 'undefined') window.removeEventListener('focus', onVisible)
     }
   }, [adopt, bridge, followEnabled])
 
