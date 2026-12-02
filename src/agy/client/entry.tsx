@@ -1,0 +1,467 @@
+/**
+ * MCP App entry: boots the upstream Git panel inside Antigravity.
+ *
+ * Order matters: `ontoolinput` / `ontoolresult` / `onhostcontextchanged` are
+ * registered before `await app.connect()`, so the bootstrap result from
+ * `git_panel_open` is never missed. The panel then renders as
+ * `<ContextMenuProvider>` + `<WorkspaceBar>` + upstream `<Panel>` +
+ * `<SettingsModal>`; the panel's sessionId is its workspace path, so each
+ * workspace keeps its own controller and every Git call carries it explicitly.
+ */
+import { createElement, useCallback, useEffect, useRef, useState, useSyncExternalStore, type ComponentType, type JSX } from 'react'
+import { createRoot } from 'react-dom/client'
+import { App, applyDocumentTheme, applyHostStyleVariables } from '@modelcontextprotocol/ext-apps'
+import { Panel } from '../../client/Panel.js'
+import { ensureStyles } from '../../client/styles.js'
+import { NS } from '../../client/namespace.js'
+import { DICTIONARIES } from '../../client/locale-dicts.js'
+import { bindContext, resyncAll } from '../../client/registry.js'
+import { mountGitMenus } from '../../client/menu-register.js'
+import { stashSubTab, type SubTab } from '../../client/jump.js'
+import type { GitKey } from '../../client/locales.js'
+import { hydrateStorage } from './storage-shim.js'
+import { ContextMenuProvider, createContextMenusService, useAgyContextMenu } from './context-menu.js'
+import { createRpcBridge, type RpcBridge, type SuggestUnavailableInfo } from './rpc-bridge.js'
+import { createAgyCtx, pickLocale, type AgyAppFace, type AgyClientCtx } from './agy-ctx.js'
+import { WorkspaceBar, workspaceBarLabels } from './WorkspaceBar.js'
+import { SettingsModal } from './SettingsModal.js'
+
+const APP_INFO = { name: 'agy-git-panel', version: '0.1.0' }
+/** How long to wait for the `git_panel_open` result before bootstrapping from `app_get_state`. */
+const BOOTSTRAP_WAIT_MS = 1500
+const FOLLOW_INTERVAL_MS = 5000
+
+type Translate = (key: GitKey, params?: Record<string, string | number>) => string
+
+interface Bootstrap {
+  readonly workspace: string
+  readonly workspaceSource: string
+  readonly pinned: boolean
+  readonly recentWorkspaces: readonly string[]
+  readonly config: Record<string, unknown>
+  readonly uiPrefs: Record<string, unknown>
+  readonly initialTab: SubTab | null
+  readonly agyCliAvailable: boolean
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function isSubTab(value: unknown): value is SubTab {
+  return value === 'overview' || value === 'changes' || value === 'files'
+}
+
+function isAbsolutePath(value: string | undefined): value is string {
+  return typeof value === 'string' && /^(\/|[A-Za-z]:[\\/])/.test(value)
+}
+
+function parseBootstrap(value: unknown): Bootstrap | null {
+  if (!isRecord(value) || typeof value.workspace !== 'string' || !isRecord(value.config)) return null
+  return {
+    workspace: value.workspace,
+    workspaceSource: typeof value.workspaceSource === 'string' ? value.workspaceSource : 'none',
+    pinned: value.pinned === true,
+    recentWorkspaces: Array.isArray(value.recentWorkspaces) ? value.recentWorkspaces.filter((w): w is string => typeof w === 'string') : [],
+    config: value.config,
+    uiPrefs: isRecord(value.uiPrefs) ? value.uiPrefs : {},
+    initialTab: isSubTab(value.initialTab) ? value.initialTab : null,
+    agyCliAvailable: value.agyCliAvailable === true,
+  }
+}
+
+// ── host context (theme / styles / locale) ──────────────────────────────
+
+/** The host-context fields this entry reads (ext-apps `McpUiHostContext`; its
+ * type re-export does not resolve under NodeNext, so the slice is declared here). */
+interface HostContextSlice {
+  readonly theme?: unknown
+  readonly styles?: { readonly variables?: unknown }
+  readonly locale?: unknown
+}
+
+const localeListeners = new Set<() => void>()
+let currentLocale = pickLocale(typeof navigator !== 'undefined' ? navigator.language : undefined)
+
+function applyHostContext(ctx: HostContextSlice | undefined, agyCtx?: AgyClientCtx): void {
+  if (ctx === undefined) return
+  if (ctx.theme === 'light' || ctx.theme === 'dark') {
+    applyDocumentTheme(ctx.theme)
+    // Upstream's mermaid figures read the DSH shell's dark-theme body attribute.
+    document.body.toggleAttribute('data-ds-dark-theme', ctx.theme === 'dark')
+  }
+  const variables = ctx.styles?.variables
+  if (variables !== undefined && variables !== null && typeof variables === 'object') applyHostStyleVariables(variables as never)
+  if (typeof ctx.locale === 'string' && pickLocale(ctx.locale) !== currentLocale) {
+    currentLocale = pickLocale(ctx.locale)
+    agyCtx?.setLocale(ctx.locale)
+    for (const listener of [...localeListeners]) listener()
+  }
+}
+
+function subscribeLocale(listener: () => void): () => void {
+  localeListeners.add(listener)
+  return () => { localeListeners.delete(listener) }
+}
+
+// ── shell styles (workspace bar, settings dialog, banners) ──────────────
+
+const SHELL_CSS = `
+.agy-shell{display:flex;flex-direction:column;height:100%;min-height:0}
+.agy-shell__panel{flex:1;min-height:0;overflow:hidden;position:relative}
+.agy-shell__empty{padding:24px 16px;color:var(--dsw-alias-label-secondary);font-size:13px;line-height:1.6}
+.agy-wsbar{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:6px 8px;border-bottom:1px solid var(--dsw-alias-border-l2);font-size:12px;background:var(--dsw-alias-bg-layer-1)}
+.agy-wsbar__path{display:flex;align-items:baseline;gap:6px;min-width:0;max-width:60%;border:0;background:none;color:inherit;font:inherit;cursor:pointer;padding:2px 4px;border-radius:4px}
+.agy-wsbar__path:hover{background:var(--dsw-alias-interactive-bg-hover)}
+.agy-wsbar__name{font-weight:600;white-space:nowrap}
+.agy-wsbar__full{color:var(--dsw-alias-label-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;direction:rtl;text-align:left}
+.agy-wsbar__form{display:flex;gap:4px;flex:1;min-width:200px}
+.agy-wsbar__input{flex:1;min-width:0;font:inherit;padding:3px 6px;border:1px solid var(--dsw-alias-border-l2);border-radius:4px;background:var(--dsw-alias-bg-layer-2);color:inherit}
+.agy-wsbar__recent{max-width:140px;font:inherit;font-size:11px;padding:2px;border:1px solid var(--dsw-alias-border-l2);border-radius:4px;background:var(--dsw-alias-bg-layer-2);color:inherit}
+.agy-wsbar__chip,.agy-wsbar__btn,.agy-wsbar__icon{font:inherit;font-size:11px;padding:2px 8px;border:1px solid var(--dsw-alias-border-l2);border-radius:999px;background:var(--dsw-alias-bg-layer-2);color:inherit;cursor:pointer;white-space:nowrap}
+.agy-wsbar__btn{border-radius:4px}
+.agy-wsbar__btn:disabled{opacity:.5;cursor:default}
+.agy-wsbar__btn--primary{background:var(--dsw-alias-state-business-primary);border-color:transparent;color:#fff}
+.agy-wsbar__chip--pinned{border-color:var(--dsw-alias-state-business-primary)}
+.agy-wsbar__icon{border:0;background:none;font-size:14px;padding:2px 4px}
+.agy-wsbar__spacer{flex:1}
+.agy-wsbar__error{flex-basis:100%;color:var(--dsw-alias-state-error-primary)}
+.agy-banner{display:flex;align-items:center;gap:8px;padding:6px 8px;font-size:12px;border-bottom:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-state-warn-primary)}
+.agy-banner span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.agy-modal__backdrop{position:fixed;inset:0;background:rgba(0,0,0,.35);display:flex;align-items:center;justify-content:center;z-index:1000}
+.agy-modal{width:min(520px,calc(100vw - 24px));max-height:calc(100vh - 24px);display:flex;flex-direction:column;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);border:1px solid var(--dsw-alias-border-l2);border-radius:8px;box-shadow:var(--agy-popover-shadow);outline:none}
+.agy-modal__title{margin:0;padding:12px 16px;font-size:14px;border-bottom:1px solid var(--dsw-alias-border-l2)}
+.agy-modal__body{padding:12px 16px;overflow:auto;display:flex;flex-direction:column;gap:10px;font-size:12px}
+.agy-modal__actions{display:flex;justify-content:flex-end;gap:8px;padding:10px 16px;border-top:1px solid var(--dsw-alias-border-l2)}
+.agy-field{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.agy-field select,.agy-field textarea{font:inherit;padding:3px 6px;border:1px solid var(--dsw-alias-border-l2);border-radius:4px;background:var(--dsw-alias-bg-layer-2);color:inherit}
+.agy-field--check{justify-content:flex-start}
+.agy-field--block{flex-direction:column;align-items:stretch}
+.agy-field--block textarea{width:100%;resize:vertical;font-family:var(--dsw-font-mono)}
+.agy-field__hint{margin:0;color:var(--dsw-alias-label-tertiary);font-size:11px}
+.agy-field__hint--error{color:var(--dsw-alias-state-error-primary)}
+`
+
+function ensureShellStyles(): void {
+  if (document.getElementById('agy-shell-css') !== null) return
+  const tag = document.createElement('style')
+  tag.id = 'agy-shell-css'
+  tag.textContent = SHELL_CSS
+  document.head.appendChild(tag)
+}
+
+const SHELL_TEXT = {
+  zh: {
+    empty: '尚未选择工作区：点击上方「未选择工作区」输入路径，或从最近工作区中选择。',
+    suggestUnavailable: 'AI 提交信息生成不可用（本地 agy CLI 未登录或不可用）',
+    sendToChat: '发送到当前对话生成',
+    dismiss: '关闭',
+  },
+  en: {
+    empty: 'No workspace selected: click "No workspace selected" above to enter a path, or pick a recent workspace.',
+    suggestUnavailable: 'AI commit message unavailable (local agy CLI not signed in or missing)',
+    sendToChat: 'Generate in the current chat',
+    dismiss: 'Dismiss',
+  },
+}
+
+// ── root component ──────────────────────────────────────────────────────
+
+interface WorkspaceView {
+  readonly workspace: string
+  readonly source: string
+  readonly pinned: boolean
+}
+
+interface RootProps {
+  readonly app: AgyAppFace
+  readonly ctx: AgyClientCtx
+  readonly bridge: RpcBridge
+  readonly t: Translate
+  readonly initial: Bootstrap
+  readonly setCurrentWorkspace: (workspace: string) => void
+  readonly registerBootstrapHandler: (handler: (b: Bootstrap) => void) => void
+}
+
+function Root({ app, ctx, bridge, t, initial, setCurrentWorkspace, registerBootstrapHandler }: RootProps): JSX.Element {
+  const locale = useSyncExternalStore(subscribeLocale, () => currentLocale)
+  const config = useSyncExternalStore(ctx.config.subscribe, ctx.config.get)
+  const quotes = useSyncExternalStore(ctx.quotes.subscribe, ctx.quotes.list)
+  const [view, setView] = useState<WorkspaceView>({ workspace: initial.workspace, source: initial.workspaceSource, pinned: initial.pinned })
+  const [recent, setRecent] = useState<readonly string[]>(initial.recentWorkspaces)
+  const [error, setError] = useState('')
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [fallback, setFallback] = useState<SuggestUnavailableInfo | null>(null)
+  const viewRef = useRef(view)
+  viewRef.current = view
+  setCurrentWorkspace(view.workspace)
+  const caps = ctx.capabilities()
+  const labels = workspaceBarLabels(locale)
+  const text = locale === 'zh' ? SHELL_TEXT.zh : SHELL_TEXT.en
+
+  useEffect(() => bridge.onSuggestUnavailable((info) => setFallback(info)), [bridge])
+
+  const adopt = useCallback((next: WorkspaceView, tab?: SubTab | null) => {
+    if (tab !== undefined && tab !== null && next.workspace !== '') stashSubTab(next.workspace, tab)
+    setCurrentWorkspace(next.workspace)
+    setView(next)
+    setError('')
+  }, [setCurrentWorkspace])
+
+  /** User choice: switch and pin (manual switching stops following). */
+  const switchManually = useCallback(async (path: string) => {
+    const res = await bridge.setWorkspace(path, true)
+    if (!res.ok) {
+      setError(res.error.message ?? res.error.code)
+      return
+    }
+    setRecent(res.recentWorkspaces)
+    adopt({ workspace: res.workspace, source: 'explicit', pinned: res.pinned })
+  }, [adopt, bridge])
+
+  const togglePin = useCallback(async () => {
+    const current = viewRef.current
+    if (current.workspace === '') return
+    const res = await bridge.setWorkspace(current.workspace, !current.pinned)
+    if (!res.ok) {
+      setError(res.error.message ?? res.error.code)
+      return
+    }
+    setRecent(res.recentWorkspaces)
+    setView((prev) => (prev.workspace === res.workspace ? { ...prev, pinned: res.pinned } : prev))
+  }, [bridge])
+
+  // A later `git_panel_open` (the agent driving the open pane) updates the view.
+  useEffect(() => {
+    registerBootstrapHandler((b) => {
+      ctx.config.replace(b.config)
+      setRecent(b.recentWorkspaces)
+      const current = viewRef.current
+      if (b.workspace !== '' && b.workspace !== current.workspace && (b.workspaceSource === 'explicit' || current.workspace === '' || !current.pinned)) {
+        adopt({ workspace: b.workspace, source: b.workspaceSource, pinned: b.pinned }, b.initialTab)
+      } else if (b.initialTab !== null && current.workspace !== '') {
+        stashSubTab(current.workspace, b.initialTab)
+      }
+    })
+  }, [adopt, ctx, registerBootstrapHandler])
+
+  // Follow the session's active workspace (hook-recorded) while not pinned.
+  // Edge-triggered: only a change of the active workspace moves the panel, so
+  // a workspace the agent opened explicitly is not overridden on the next tick.
+  const followEnabled = !view.pinned && config.followSessionCheckout !== false
+  useEffect(() => {
+    if (!followEnabled) return undefined
+    let lastSeen: string | undefined
+    let alive = true
+    const tick = async (): Promise<void> => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      let active: string
+      try {
+        active = (await bridge.getState('poll')).activeWorkspace
+      } catch {
+        return
+      }
+      if (!alive || active === '') return
+      const current = viewRef.current
+      const changed = lastSeen !== undefined && active !== lastSeen
+      const adoptEmpty = current.workspace === ''
+      lastSeen = active
+      if ((changed || adoptEmpty) && active !== current.workspace && !current.pinned) {
+        const res = await bridge.setWorkspace(active)
+        if (!alive || !res.ok) return
+        setRecent(res.recentWorkspaces)
+        adopt({ workspace: res.workspace, source: 'hook', pinned: false })
+      }
+    }
+    void tick()
+    const timer = setInterval(() => { void tick() }, FOLLOW_INTERVAL_MS)
+    return () => {
+      alive = false
+      clearInterval(timer)
+    }
+  }, [adopt, bridge, followEnabled])
+
+  const saveSettings = useCallback(async (patch: Record<string, unknown>) => {
+    const ok = await ctx.config.save(patch)
+    if (ok) resyncAll()
+    return ok
+  }, [ctx])
+
+  const sendPromptToChat = useCallback(async () => {
+    if (fallback === null) return
+    try {
+      await app.sendMessage({ role: 'user', content: [{ type: 'text', text: fallback.promptPreview }] })
+      setFallback(null)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    }
+  }, [app, fallback])
+
+  return (
+    <div className="agy-shell">
+      <WorkspaceBar
+        workspace={view.workspace}
+        pinned={view.pinned}
+        following={followEnabled}
+        recent={recent}
+        quoteCount={quotes.length}
+        canQuote={caps.updateModelContext}
+        canSendMessage={caps.message}
+        error={error}
+        labels={labels}
+        onSwitch={(path) => { void switchManually(path) }}
+        onTogglePin={() => { void togglePin() }}
+        onSendQuotes={() => { void ctx.quotes.sendNow() }}
+        onClearQuotes={() => { void ctx.quotes.clear() }}
+        onOpenSettings={() => setSettingsOpen(true)}
+      />
+      {fallback !== null ? (
+        <div className="agy-banner" role="status" data-testid="agy-suggest-fallback">
+          <span title={fallback.message}>{text.suggestUnavailable}{fallback.message !== undefined ? `: ${fallback.message}` : ''}</span>
+          {caps.message ? (
+            <button type="button" className="agy-wsbar__btn agy-wsbar__btn--primary" onClick={() => { void sendPromptToChat() }} data-testid="agy-suggest-send">
+              {text.sendToChat}
+            </button>
+          ) : null}
+          <button type="button" className="agy-wsbar__btn" onClick={() => setFallback(null)}>{text.dismiss}</button>
+        </div>
+      ) : null}
+      <div className="agy-shell__panel">
+        {view.workspace === '' ? (
+          <div className="agy-shell__empty" data-testid="agy-empty">{text.empty}</div>
+        ) : (
+          <Panel
+            key={view.workspace}
+            ctx={ctx}
+            sessionId={view.workspace}
+            t={t}
+            host="sidebar"
+            visible
+            useContextMenu={useAgyContextMenu}
+          />
+        )}
+      </div>
+      <SettingsModal
+        open={settingsOpen}
+        locale={locale}
+        config={config}
+        loadModels={() => bridge.listModels()}
+        onSave={saveSettings}
+        onClose={() => setSettingsOpen(false)}
+      />
+    </div>
+  )
+}
+
+// ── boot ────────────────────────────────────────────────────────────────
+
+async function main(): Promise<void> {
+  const rootEl = document.getElementById('root')
+  if (rootEl === null) return
+  ensureShellStyles()
+
+  const app = new App(APP_INFO, {})
+  let agyCtx: AgyClientCtx | undefined
+  let bootstrapHandler: ((b: Bootstrap) => void) | null = null
+  let firstBootstrap: ((b: Bootstrap) => void) | null = null
+  let pendingTab: SubTab | null = null
+
+  // Registered before connect(): the host may deliver these right after the handshake.
+  app.ontoolinput = (params) => {
+    const tab = (params.arguments as Record<string, unknown> | undefined)?.tab
+    if (isSubTab(tab)) pendingTab = tab
+  }
+  app.ontoolresult = (res) => {
+    const b = parseBootstrap(res.structuredContent)
+    if (b === null) return
+    if (firstBootstrap !== null) firstBootstrap(b)
+    else bootstrapHandler?.(b)
+  }
+  app.onhostcontextchanged = (params) => applyHostContext(params as HostContextSlice, agyCtx)
+
+  await app.connect()
+  const hostContext = app.getHostContext() as (HostContextSlice & { locale?: string }) | undefined
+  applyHostContext(hostContext)
+
+  let currentWorkspace = ''
+  const bridge = createRpcBridge(app, (sessionId) => (isAbsolutePath(sessionId) ? sessionId : currentWorkspace))
+
+  // The `git_panel_open` result normally arrives right after connect; a surface
+  // that never delivers one bootstraps from persisted state instead.
+  let bootstrap = await new Promise<Bootstrap | null>((resolve) => {
+    const timer = setTimeout(() => { firstBootstrap = null; resolve(null) }, BOOTSTRAP_WAIT_MS)
+    firstBootstrap = (b) => {
+      clearTimeout(timer)
+      firstBootstrap = null
+      resolve(b)
+    }
+  })
+  if (bootstrap === null) {
+    try {
+      const st = await bridge.getState()
+      bootstrap = {
+        workspace: st.resolved.workspace,
+        workspaceSource: st.resolved.source,
+        pinned: st.state.pinnedWorkspaces[st.resolved.workspace] === true,
+        recentWorkspaces: st.state.recentWorkspaces,
+        config: st.state.config,
+        uiPrefs: st.state.uiPrefs,
+        initialTab: pendingTab,
+        agyCliAvailable: st.agyCliAvailable,
+      }
+    } catch {
+      bootstrap = { workspace: '', workspaceSource: 'none', pinned: false, recentWorkspaces: [], config: {}, uiPrefs: {}, initialTab: null, agyCliAvailable: false }
+    }
+  }
+  currentWorkspace = bootstrap.workspace
+
+  // UI preferences (`localStorage` in upstream code) live in state.json.
+  hydrateStorage(bootstrap.uiPrefs, (next) => { void bridge.saveState({ uiPrefs: next }) })
+
+  const menus = createContextMenusService()
+  const appFace = app as unknown as AgyAppFace
+  const ctx = createAgyCtx({
+    app: appFace,
+    bridge,
+    contextMenus: menus,
+    config: bootstrap.config,
+    locale: hostContext?.locale ?? (typeof navigator !== 'undefined' ? navigator.language : undefined),
+    onQuoteError: (message) => menus.notify(message, false),
+  })
+  agyCtx = ctx
+  currentLocale = pickLocale(hostContext?.locale ?? (typeof navigator !== 'undefined' ? navigator.language : undefined))
+
+  // Upstream `apply()` minus the DSH-only slots (conversation tab, input pill, config page).
+  ensureStyles()
+  bindContext(ctx)
+  ctx.effect(() => ctx.locale.register(NS, DICTIONARIES) ?? undefined, 'agy-git-panel: dictionaries')
+  mountGitMenus(ctx)
+  const t = ctx.locale.bind(NS) as Translate
+
+  const tab = bootstrap.initialTab ?? pendingTab
+  if (tab !== null && bootstrap.workspace !== '') stashSubTab(bootstrap.workspace, tab)
+
+  const iconResolver = (icon: { key: string }) => {
+    const component = ctx.iconComponent(icon.key)
+    return typeof component === 'function' ? createElement(component as ComponentType<{ size: number; icon: { key: string } }>, { size: 14, icon }) : null
+  }
+
+  createRoot(rootEl).render(
+    <ContextMenuProvider service={menus} iconResolver={iconResolver}>
+      <Root
+        app={appFace}
+        ctx={ctx}
+        bridge={bridge}
+        t={t}
+        initial={bootstrap}
+        setCurrentWorkspace={(workspace) => { currentWorkspace = workspace }}
+        registerBootstrapHandler={(handler) => { bootstrapHandler = handler }}
+      />
+    </ContextMenuProvider>,
+  )
+}
+
+void main().catch((error: unknown) => {
+  const rootEl = document.getElementById('root')
+  if (rootEl !== null) rootEl.textContent = `Git Panel failed to start: ${error instanceof Error ? error.message : String(error)}`
+})
