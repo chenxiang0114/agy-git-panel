@@ -1,9 +1,10 @@
 /**
- * Top workspace bar: current workspace, follow/pin toggle, recent-workspace
- * picker, manual path input, review-quote send/clear (gated on the host's
- * `message` / `updateModelContext` capabilities) and the ⚙️ settings button.
+ * Top workspace bar: unified workspace dropdown (current workspace, follow/pin
+ * toggle, recent-workspace list, manual path input), review-quote send/clear
+ * (gated on the host's `message` / `updateModelContext` capabilities) and the
+ * settings button.
  */
-import { useState, type FormEvent, type JSX } from 'react'
+import { useEffect, useRef, useState, type FormEvent, type JSX } from 'react'
 
 export interface WorkspaceBarLabels {
   readonly noWorkspace: string
@@ -28,7 +29,7 @@ const ZH: WorkspaceBarLabels = {
   pinned: '已钉住',
   manual: '手动',
   pinTitle: '钉住当前工作区（不再自动跟随会话）',
-  followTitle: '取消钉住，自动跟随会话工作区',
+  followTitle: '恢复自动跟随会话工作区',
   recent: '最近工作区',
   inputPlaceholder: '输入工作区绝对路径…',
   go: '切换',
@@ -45,7 +46,7 @@ const EN: WorkspaceBarLabels = {
   pinned: 'Pinned',
   manual: 'Manual',
   pinTitle: 'Pin this workspace (stop following the session)',
-  followTitle: 'Unpin and follow the session workspace',
+  followTitle: 'Resume following the session workspace',
   recent: 'Recent workspaces',
   inputPlaceholder: 'Absolute workspace path…',
   go: 'Open',
@@ -83,75 +84,181 @@ function baseName(path: string): string {
   return parts.at(-1) ?? path
 }
 
+function FolderIcon(): JSX.Element {
+  return (
+    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path
+        d="M1.75 3.25A1.25 1.25 0 0 1 3 2h3.1c.38 0 .74.17.98.47l.72.9H13A1.25 1.25 0 0 1 14.25 4.6v7.15A1.25 1.25 0 0 1 13 13H3a1.25 1.25 0 0 1-1.25-1.25V3.25Z"
+        stroke="currentColor"
+        strokeWidth="1.25"
+        strokeLinejoin="round"
+      />
+    </svg>
+  )
+}
+
+function ChevronIcon({ open }: { readonly open: boolean }): JSX.Element {
+  return (
+    <svg
+      width="12"
+      height="12"
+      viewBox="0 0 16 16"
+      fill="none"
+      aria-hidden="true"
+      style={open ? { transform: 'rotate(180deg)' } : undefined}
+    >
+      <path d="M4.25 6.25 8 10l3.75-3.75" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  )
+}
+
+function SettingsIcon(): JSX.Element {
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path
+        d="M6.7 2.1h2.6l.35 1.5c.36.12.7.29 1 .5l1.46-.53 1.3 2.25-1.12 1.02c.04.21.06.43.06.66s-.02.45-.06.66l1.12 1.02-1.3 2.25-1.46-.53c-.3.21-.64.38-1 .5l-.35 1.5H6.7l-.35-1.5c-.36-.12-.7-.29-1-.5l-1.46.53-1.3-2.25 1.12-1.02A3.9 3.9 0 0 1 3.65 8c0-.23.02-.45.06-.66L2.59 6.32l1.3-2.25 1.46.53c.3-.21.64-.38 1-.5l.35-1.5Z"
+        stroke="currentColor"
+        strokeWidth="1.2"
+        strokeLinejoin="round"
+      />
+      <circle cx="8" cy="8" r="1.85" stroke="currentColor" strokeWidth="1.2" />
+    </svg>
+  )
+}
+
 export function WorkspaceBar(props: WorkspaceBarProps): JSX.Element {
   const { labels } = props
-  const [editing, setEditing] = useState(false)
+  const [open, setOpen] = useState(false)
   const [draft, setDraft] = useState('')
+  const anchorRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    if (!open) return
+    const onPointerDown = (event: MouseEvent): void => {
+      const root = anchorRef.current
+      if (root !== null && event.target instanceof Node && !root.contains(event.target)) setOpen(false)
+    }
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') setOpen(false)
+    }
+    document.addEventListener('mousedown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [open])
 
   const submit = (event: FormEvent): void => {
     event.preventDefault()
     const value = draft.trim()
     if (value === '') return
     props.onSwitch(value)
-    setEditing(false)
     setDraft('')
+    setOpen(false)
   }
 
-  const others = props.recent.filter((w) => w !== props.workspace)
+  const pickRecent = (path: string): void => {
+    setOpen(false)
+    if (path !== props.workspace) props.onSwitch(path)
+  }
+
+  const statusText = props.pinned ? labels.pinned : props.following ? labels.following : labels.manual
+  const recentList = props.workspace !== '' && !props.recent.includes(props.workspace)
+    ? [props.workspace, ...props.recent]
+    : props.recent
 
   return (
     <div className="agy-wsbar" role="toolbar" aria-label="Workspace">
-      {editing ? (
-        <form className="agy-wsbar__form" onSubmit={submit}>
-          <input
-            className="agy-wsbar__input"
-            autoFocus
-            value={draft}
-            placeholder={labels.inputPlaceholder}
-            aria-label={labels.inputPlaceholder}
-            onChange={(e) => setDraft(e.target.value)}
-            onKeyDown={(e) => { if (e.key === 'Escape') { setEditing(false); setDraft('') } }}
-          />
-          <button type="submit" className="agy-wsbar__btn">{labels.go}</button>
-          <button type="button" className="agy-wsbar__btn" onClick={() => { setEditing(false); setDraft('') }}>{labels.cancel}</button>
-        </form>
-      ) : (
-        <>
-          <button
-            type="button"
-            className="agy-wsbar__path"
-            title={props.workspace === '' ? labels.change : `${props.workspace}\n${labels.change}`}
-            onClick={() => { setDraft(props.workspace); setEditing(true) }}
-          >
-            <span className="agy-wsbar__name">{props.workspace === '' ? labels.noWorkspace : baseName(props.workspace)}</span>
-            {props.workspace !== '' ? <span className="agy-wsbar__full"><bdi dir="ltr">{props.workspace}</bdi></span> : null}
-          </button>
-          {others.length > 0 ? (
-            <select
-              className="agy-wsbar__recent"
-              aria-label={labels.recent}
-              title={labels.recent}
-              value=""
-              onChange={(e) => { if (e.target.value !== '') props.onSwitch(e.target.value) }}
-            >
-              <option value="">{labels.recent}</option>
-              {others.map((w) => <option key={w} value={w}>{w}</option>)}
-            </select>
-          ) : null}
+      <div className="agy-wsbar__anchor" ref={anchorRef}>
+        <button
+          type="button"
+          className={`agy-wsbar__trigger${open ? ' agy-wsbar__trigger--open' : ''}`}
+          aria-haspopup="dialog"
+          aria-expanded={open}
+          title={props.workspace === '' ? labels.change : `${props.workspace}\n${labels.change}`}
+          onClick={() => setOpen((prev) => !prev)}
+          data-testid="agy-ws-trigger"
+        >
+          <span className="agy-wsbar__icon-wrap"><FolderIcon /></span>
+          <span className="agy-wsbar__name">{props.workspace === '' ? labels.noWorkspace : baseName(props.workspace)}</span>
           {props.workspace !== '' ? (
-            <button
-              type="button"
-              className={`agy-wsbar__chip${props.pinned ? ' agy-wsbar__chip--pinned' : ''}`}
-              aria-pressed={props.pinned}
-              title={props.pinned ? labels.followTitle : labels.pinTitle}
-              onClick={props.onTogglePin}
-            >
-              {props.pinned ? `📌 ${labels.pinned}` : props.following ? `⟳ ${labels.following}` : `📍 ${labels.manual}`}
-            </button>
+            <span className={`agy-wsbar__badge${props.pinned ? ' agy-wsbar__badge--pinned' : ''}`}>
+              <span className="agy-wsbar__dot" aria-hidden="true" />
+              {statusText}
+            </span>
           ) : null}
-        </>
-      )}
+          <span className="agy-wsbar__chev"><ChevronIcon open={open} /></span>
+        </button>
+
+        {open ? (
+          <div className="agy-wsbar__dropdown" role="dialog" aria-label={labels.change} data-testid="agy-ws-dropdown">
+            {props.workspace !== '' ? (
+              <div className="agy-wsbar__section">
+                <div className="agy-wsbar__current" title={props.workspace}>
+                  <bdi dir="ltr">{props.workspace}</bdi>
+                </div>
+                <button
+                  type="button"
+                  className="agy-wsbar__btn agy-wsbar__pin-btn"
+                  aria-pressed={props.pinned}
+                  onClick={props.onTogglePin}
+                >
+                  {props.pinned ? labels.followTitle : labels.pinTitle}
+                </button>
+              </div>
+            ) : null}
+
+            {recentList.length > 0 ? (
+              <div className="agy-wsbar__section">
+                <div className="agy-wsbar__heading">{labels.recent}</div>
+                <div className="agy-wsbar__list" role="listbox" aria-label={labels.recent}>
+                  {recentList.map((w) => {
+                    const active = w === props.workspace
+                    return (
+                      <button
+                        key={w}
+                        type="button"
+                        role="option"
+                        aria-selected={active}
+                        className={`agy-wsbar__item${active ? ' agy-wsbar__item--active' : ''}`}
+                        title={w}
+                        onClick={() => pickRecent(w)}
+                      >
+                        <span className="agy-wsbar__item-main">
+                          <span className="agy-wsbar__item-name">{baseName(w)}</span>
+                          <span className="agy-wsbar__item-path"><bdi dir="ltr">{w}</bdi></span>
+                        </span>
+                        {active ? <span className="agy-wsbar__check" aria-hidden="true">✓</span> : null}
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+            ) : null}
+
+            <form className="agy-wsbar__form" onSubmit={submit}>
+              <input
+                className="agy-wsbar__input"
+                value={draft}
+                placeholder={labels.inputPlaceholder}
+                aria-label={labels.inputPlaceholder}
+                onChange={(e) => setDraft(e.target.value)}
+              />
+              <button type="submit" className="agy-wsbar__btn agy-wsbar__btn--primary" disabled={draft.trim() === ''}>
+                {labels.go}
+              </button>
+            </form>
+
+            {props.error !== undefined && props.error !== '' ? (
+              <div className="agy-wsbar__dropdown-error" role="alert">{props.error}</div>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+
       <span className="agy-wsbar__spacer" />
+
       {props.canQuote && props.quoteCount > 0 ? (
         <>
           {props.canSendMessage ? (
@@ -162,8 +269,21 @@ export function WorkspaceBar(props: WorkspaceBarProps): JSX.Element {
           <button type="button" className="agy-wsbar__btn" onClick={props.onClearQuotes} data-testid="agy-clear-quotes">{labels.clearQuotes}</button>
         </>
       ) : null}
-      <button type="button" className="agy-wsbar__icon" title={labels.settings} aria-label={labels.settings} onClick={props.onOpenSettings} data-testid="agy-settings">⚙️</button>
-      {props.error !== undefined && props.error !== '' ? <div className="agy-wsbar__error" role="alert">{props.error}</div> : null}
+
+      <button
+        type="button"
+        className="agy-wsbar__icon"
+        title={labels.settings}
+        aria-label={labels.settings}
+        onClick={props.onOpenSettings}
+        data-testid="agy-settings"
+      >
+        <SettingsIcon />
+      </button>
+
+      {!open && props.error !== undefined && props.error !== '' ? (
+        <div className="agy-wsbar__error" role="alert">{props.error}</div>
+      ) : null}
     </div>
   )
 }

@@ -454,6 +454,12 @@ test('aux_pane e2e: tabs, diff inline review comment, settings persistence, dark
   try {
     const { page, frame, pageErrors, consoleErrors } = session
 
+    // 0. Verify unified workspace dropdown opens and closes on Escape.
+    await frame.getByTestId('agy-ws-trigger').click()
+    await frame.getByTestId('agy-ws-dropdown').waitFor({ state: 'visible', timeout: 5_000 })
+    await page.keyboard.press('Escape')
+    await frame.getByTestId('agy-ws-dropdown').waitFor({ state: 'hidden', timeout: 5_000 })
+
     // 1. Verify all three main tabs render and switch cleanly (Overview / Changes / Files).
     const overviewTab = frame.getByRole('tab', { name: /Git 总览|Git/ })
     const changesTab = frame.getByRole('tab', { name: /变更记录|变更/ })
