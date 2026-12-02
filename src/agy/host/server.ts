@@ -41,7 +41,7 @@ import type {
 } from '../../host/types.js'
 import { createNodeSubprocess } from './subprocess.js'
 import { createStateStore, type PersistedState } from './state-store.js'
-import { createSnapshotDepsForWorkspace, readActiveWorkspace, resolveInitialWorkspace, ROOTS_TIMEOUT_MS } from './workspace.js'
+import { createSnapshotDepsForWorkspace, discoverAgyProjects, readActiveWorkspaceRecord, resolveInitialWorkspace, ROOTS_TIMEOUT_MS } from './workspace.js'
 import { createSuggestManager } from './agy-llm.js'
 
 export const APP_URI = 'ui://agy-git-panel/app.html'
@@ -326,11 +326,17 @@ export function createAgyGitServer(opts: AgyGitServerOptions): AgyGitServer {
           rootsTimeoutMs,
         })
         if (resolved.workspace !== '') state = remember(await store.touchWorkspace(resolved.workspace))
+        const [agyProjects, activeRec] = await Promise.all([
+          discoverAgyProjects(),
+          readActiveWorkspaceRecord(dataDir),
+        ])
         const bootstrap = {
           workspace: resolved.workspace,
           workspaceSource: resolved.source,
-          pinned: resolved.workspace !== '' && state.pinnedWorkspaces[resolved.workspace] === true,
+          pinned: false,
           recentWorkspaces: state.recentWorkspaces,
+          agyProjects,
+          activeWorkspaceUpdatedAt: activeRec?.updatedAt ?? 0,
           config: state.config,
           uiPrefs: state.uiPrefs,
           initialTab: args.tab ?? null,
@@ -461,10 +467,16 @@ export function createAgyGitServer(opts: AgyGitServerOptions): AgyGitServer {
 
   appTool('app_get_state', 'Persisted panel state plus the hook-recorded active workspace.', {}, async () => {
     const state = remember(await store.load())
-    const resolved = await resolveInitialWorkspace({ listRoots: cachedRoots, dataDir, state, rootsTimeoutMs })
+    const [resolved, activeRec, agyProjects] = await Promise.all([
+      resolveInitialWorkspace({ listRoots: cachedRoots, dataDir, state, rootsTimeoutMs }),
+      readActiveWorkspaceRecord(dataDir),
+      discoverAgyProjects(),
+    ])
     return {
       state,
-      activeWorkspace: (await readActiveWorkspace(dataDir)) ?? '',
+      activeWorkspace: activeRec?.workspace ?? '',
+      activeWorkspaceUpdatedAt: activeRec?.updatedAt ?? 0,
+      agyProjects,
       resolved,
       agyCliAvailable: await agyAvailable(),
     }
@@ -501,11 +513,13 @@ export function createAgyGitServer(opts: AgyGitServerOptions): AgyGitServer {
       if (!isDirectory(workspace)) return { ok: false, error: { code: 'cwd-unavailable', message: 'workspace is not a directory' } }
       let state = remember(await store.touchWorkspace(workspace))
       if (args.pinned !== undefined) state = remember(await store.save({ pinnedWorkspaces: { [workspace]: args.pinned } }))
+      const agyProjects = await discoverAgyProjects()
       return {
         ok: true,
         workspace,
-        pinned: state.pinnedWorkspaces[workspace] === true,
+        pinned: args.pinned === true,
         recentWorkspaces: state.recentWorkspaces,
+        agyProjects,
       }
     },
   )

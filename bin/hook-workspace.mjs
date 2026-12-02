@@ -11,7 +11,7 @@
  * - Writes atomically (temp file + rename) and always writes `{}` to stdout
  *   before exiting (Antigravity hook I/O contract).
  */
-import { mkdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { isAbsolute, join, parse, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -116,6 +116,22 @@ if (process.env.AGY_GIT_PANEL_SUGGEST === '1') {
     return join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-git-panel')
   }
 
+  function pickProject(projectId) {
+    if (typeof projectId !== 'string' || projectId === '' || projectId === 'outside-of-project') return undefined
+    try {
+      const file = join(homedir(), '.gemini', 'config', 'projects', `${projectId}.json`)
+      const raw = JSON.parse(readFileSync(file, 'utf8'))
+      const resources = Array.isArray(raw?.projectResources?.resources) ? raw.projectResources.resources : []
+      for (const res of resources) {
+        const hit = pick(res?.gitFolder?.folderUri)
+        if (hit !== undefined) return hit
+      }
+    } catch {
+      return undefined
+    }
+    return undefined
+  }
+
   async function main() {
     const text = await readStdin()
     let payload
@@ -128,6 +144,7 @@ if (process.env.AGY_GIT_PANEL_SUGGEST === '1') {
       ?? pick(payload.workspacePath)
       ?? pick(payload.workspace_path)
       ?? pick(payload.cwd)
+      ?? pickProject(payload.projectId ?? payload.project_id ?? process.env.ANTIGRAVITY_PROJECT_ID)
     if (workspace === undefined) return
     const dir = dataDir()
     const file = join(dir, 'active-workspace.json')

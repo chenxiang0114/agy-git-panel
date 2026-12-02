@@ -10,8 +10,8 @@
  * install dir, so git never scans the whole disk by accident. An explicit
  * workspace is the user's own choice and is only required to be non-empty.
  */
-import { realpathSync, statSync } from 'node:fs'
-import { readFile } from 'node:fs/promises'
+import { existsSync, realpathSync, statSync } from 'node:fs'
+import { readdir, readFile, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { isAbsolute, join, parse, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -74,22 +74,151 @@ function pickAuto(value: unknown): string | undefined {
   return isExistingDirectory(resolved) ? resolved : undefined
 }
 
-/** Read the hook-recorded workspace; missing / corrupt / disallowed → undefined. */
-export async function readActiveWorkspace(dataDir: string): Promise<string | undefined> {
+export interface AgyProjectEntry {
+  readonly id: string
+  readonly name: string
+  readonly path: string
+  readonly isGit: boolean
+  readonly isGithub: boolean
+  readonly repoSlug?: string
+}
+
+export interface ActiveWorkspaceRecord {
+  readonly workspace: string
+  readonly updatedAt: number
+}
+
+function defaultProjectsDir(): string {
+  const fromEnv = process.env.AGY_GIT_PANEL_PROJECTS_DIR
+  if (typeof fromEnv === 'string' && fromEnv !== '') return fromEnv
+  return join(homedir(), '.gemini', 'config', 'projects')
+}
+
+export function extractGithubSlug(remoteUrl: string): string | undefined {
+  const m = /github\.com[:/]([^/\s]+\/[^/\s]+?)(?:\.git)?$/i.exec(remoteUrl.trim())
+  return m?.[1]
+}
+
+async function inspectGitRepo(dir: string): Promise<{ isGit: boolean; isGithub: boolean; repoSlug?: string }> {
+  const dotGit = join(dir, '.git')
+  if (!existsSync(dotGit)) return { isGit: false, isGithub: false }
+  try {
+    const st = statSync(dotGit)
+    if (st.isFile()) return { isGit: true, isGithub: false }
+    const cfg = await readFile(join(dotGit, 'config'), 'utf8')
+    let isGithub = false
+    let repoSlug: string | undefined
+    for (const line of cfg.split(/\r?\n/)) {
+      const m = /^\s*url\s*=\s*(.+)$/.exec(line)
+      if (!m) continue
+      const slug = extractGithubSlug(m[1])
+      if (slug !== undefined) {
+        isGithub = true
+        repoSlug ??= slug
+      }
+    }
+    return { isGit: true, isGithub, ...(repoSlug !== undefined ? { repoSlug } : {}) }
+  } catch {
+    return { isGit: true, isGithub: false }
+  }
+}
+
+/** Discover Antigravity projects configured under `~/.gemini/config/projects/*.json`. */
+export async function discoverAgyProjects(projectsDir = defaultProjectsDir()): Promise<AgyProjectEntry[]> {
+  let entries: string[]
+  try {
+    entries = await readdir(projectsDir)
+  } catch {
+    return []
+  }
+  const seen = new Set<string>()
+  const items: AgyProjectEntry[] = []
+  for (const entry of entries) {
+    if (!entry.endsWith('.json')) continue
+    let raw: unknown
+    try {
+      raw = JSON.parse(await readFile(join(projectsDir, entry), 'utf8'))
+    } catch {
+      continue
+    }
+    if (raw === null || typeof raw !== 'object') continue
+    const obj = raw as {
+      id?: unknown
+      name?: unknown
+      projectResources?: { resources?: Array<{ gitFolder?: { folderUri?: unknown } }> }
+    }
+    const resources = Array.isArray(obj.projectResources?.resources) ? obj.projectResources.resources : []
+    for (const res of resources) {
+      const picked = pickAuto(res?.gitFolder?.folderUri)
+      if (picked === undefined || seen.has(picked)) continue
+      seen.add(picked)
+      const git = await inspectGitRepo(picked)
+      const id = typeof obj.id === 'string' && obj.id !== '' ? obj.id : entry.replace(/\.json$/, '')
+      const name = typeof obj.name === 'string' && obj.name.trim() !== '' ? obj.name.trim() : (picked.split('/').pop() ?? picked)
+      items.push({
+        id,
+        name,
+        path: picked,
+        isGit: git.isGit,
+        isGithub: git.isGithub,
+        ...(git.repoSlug !== undefined ? { repoSlug: git.repoSlug } : {}),
+      })
+    }
+  }
+  items.sort((a, b) => {
+    if (a.isGithub !== b.isGithub) return a.isGithub ? -1 : 1
+    if (a.isGit !== b.isGit) return a.isGit ? -1 : 1
+    return a.name.localeCompare(b.name)
+  })
+  return items
+}
+
+export async function resolveProjectById(projectId: string, projectsDir = defaultProjectsDir()): Promise<string | undefined> {
+  if (!projectId || projectId === 'outside-of-project') return undefined
+  let raw: unknown
+  try {
+    raw = JSON.parse(await readFile(join(projectsDir, `${projectId}.json`), 'utf8'))
+  } catch {
+    return undefined
+  }
+  if (raw === null || typeof raw !== 'object') return undefined
+  const obj = raw as { projectResources?: { resources?: Array<{ gitFolder?: { folderUri?: unknown } }> } }
+  const resources = Array.isArray(obj.projectResources?.resources) ? obj.projectResources.resources : []
+  for (const res of resources) {
+    const picked = pickAuto(res?.gitFolder?.folderUri)
+    if (picked !== undefined) return picked
+  }
+  return undefined
+}
+
+/** Read the hook-recorded workspace and its update timestamp. */
+export async function readActiveWorkspaceRecord(dataDir: string): Promise<ActiveWorkspaceRecord | undefined> {
+  const file = join(dataDir, ACTIVE_WORKSPACE_FILE)
   let text: string
   try {
-    text = await readFile(join(dataDir, ACTIVE_WORKSPACE_FILE), 'utf8')
+    text = await readFile(file, 'utf8')
   } catch {
     return undefined
   }
   try {
     const raw: unknown = JSON.parse(text)
     if (raw === null || typeof raw !== 'object') return undefined
-    const record = raw as { workspace?: unknown; cwd?: unknown }
-    return pickAuto(record.workspace) ?? pickAuto(record.cwd)
+    const record = raw as { workspace?: unknown; cwd?: unknown; updatedAt?: unknown }
+    const workspace = pickAuto(record.workspace) ?? pickAuto(record.cwd)
+    if (workspace === undefined) return undefined
+    let updatedAt = typeof record.updatedAt === 'string' ? Date.parse(record.updatedAt) : Number.NaN
+    if (!Number.isFinite(updatedAt)) {
+      try { updatedAt = (await stat(file)).mtimeMs } catch { updatedAt = 0 }
+    }
+    return { workspace, updatedAt }
   } catch {
     return undefined
   }
+}
+
+/** Read the hook-recorded workspace; missing / corrupt / disallowed → undefined. */
+export async function readActiveWorkspace(dataDir: string): Promise<string | undefined> {
+  return (await readActiveWorkspaceRecord(dataDir))?.workspace
 }
 
 async function rootsWithTimeout(listRoots: () => Promise<string[]>, timeoutMs: number): Promise<string[]> {
@@ -115,6 +244,8 @@ export async function resolveInitialWorkspace(opts: {
   state: PersistedState
   /** Override for tests; defaults to ROOTS_TIMEOUT_MS. */
   rootsTimeoutMs?: number
+  /** Override `~/.gemini/config/projects` for tests. */
+  projectsDir?: string
 }): Promise<{ workspace: string; source: WorkspaceResolutionSource }> {
   const explicit = toPath(opts.explicit)
   if (explicit !== undefined && explicit.trim() !== '') {
@@ -132,10 +263,19 @@ export async function resolveInitialWorkspace(opts: {
   const hooked = await readActiveWorkspace(opts.dataDir)
   if (hooked !== undefined) return { workspace: hooked, source: 'hook' }
 
+  const envProjectId = process.env.ANTIGRAVITY_PROJECT_ID
+  if (typeof envProjectId === 'string' && envProjectId !== '') {
+    const byProject = await resolveProjectById(envProjectId, opts.projectsDir)
+    if (byProject !== undefined) return { workspace: byProject, source: 'recent' }
+  }
+
   for (const recent of opts.state.recentWorkspaces ?? []) {
     const picked = pickAuto(recent)
     if (picked !== undefined) return { workspace: picked, source: 'recent' }
   }
+
+  const projects = await discoverAgyProjects(opts.projectsDir)
+  if (projects.length > 0) return { workspace: projects[0].path, source: 'recent' }
 
   return { workspace: '', source: 'none' }
 }

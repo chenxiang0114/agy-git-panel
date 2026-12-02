@@ -5,6 +5,7 @@
  * settings button.
  */
 import { useEffect, useRef, useState, type FormEvent, type JSX } from 'react'
+import type { AgyProjectItem } from './rpc-bridge.js'
 
 export interface WorkspaceBarLabels {
   readonly noWorkspace: string
@@ -13,6 +14,7 @@ export interface WorkspaceBarLabels {
   readonly manual: string
   readonly pinTitle: string
   readonly followTitle: string
+  readonly agyProjects: string
   readonly recent: string
   readonly inputPlaceholder: string
   readonly go: string
@@ -30,6 +32,7 @@ const ZH: WorkspaceBarLabels = {
   manual: '手动',
   pinTitle: '钉住当前工作区（不再自动跟随会话）',
   followTitle: '恢复自动跟随会话工作区',
+  agyProjects: 'Antigravity 项目',
   recent: '最近工作区',
   inputPlaceholder: '输入工作区绝对路径…',
   go: '切换',
@@ -47,6 +50,7 @@ const EN: WorkspaceBarLabels = {
   manual: 'Manual',
   pinTitle: 'Pin this workspace (stop following the session)',
   followTitle: 'Resume following the session workspace',
+  agyProjects: 'Antigravity projects',
   recent: 'Recent workspaces',
   inputPlaceholder: 'Absolute workspace path…',
   go: 'Open',
@@ -67,6 +71,7 @@ export interface WorkspaceBarProps {
   /** Following is effective (not pinned and the follow setting is on). */
   readonly following: boolean
   readonly recent: readonly string[]
+  readonly agyProjects?: readonly AgyProjectItem[]
   readonly quoteCount: number
   readonly canSendMessage: boolean
   readonly canQuote: boolean
@@ -164,9 +169,12 @@ export function WorkspaceBar(props: WorkspaceBarProps): JSX.Element {
   }
 
   const statusText = props.pinned ? labels.pinned : props.following ? labels.following : labels.manual
-  const recentList = props.workspace !== '' && !props.recent.includes(props.workspace)
+  const agyProjects = props.agyProjects ?? []
+  const projectPaths = new Set(agyProjects.map((p) => p.path))
+  const recentCandidates = props.workspace !== '' && !props.recent.includes(props.workspace)
     ? [props.workspace, ...props.recent]
     : props.recent
+  const recentList = recentCandidates.filter((w) => !projectPaths.has(w))
 
   return (
     <div className="agy-wsbar" role="toolbar" aria-label="Workspace">
@@ -206,6 +214,37 @@ export function WorkspaceBar(props: WorkspaceBarProps): JSX.Element {
                 >
                   {props.pinned ? labels.followTitle : labels.pinTitle}
                 </button>
+              </div>
+            ) : null}
+
+            {agyProjects.length > 0 ? (
+              <div className="agy-wsbar__section">
+                <div className="agy-wsbar__heading">{labels.agyProjects}</div>
+                <div className="agy-wsbar__list" role="listbox" aria-label={labels.agyProjects}>
+                  {agyProjects.map((proj) => {
+                    const active = proj.path === props.workspace
+                    return (
+                      <button
+                        key={proj.path}
+                        type="button"
+                        role="option"
+                        aria-selected={active}
+                        className={`agy-wsbar__item${active ? ' agy-wsbar__item--active' : ''}`}
+                        title={proj.path}
+                        onClick={() => pickRecent(proj.path)}
+                      >
+                        <span className="agy-wsbar__item-main">
+                          <span className="agy-wsbar__item-title">
+                            <span className="agy-wsbar__item-name">{proj.name}</span>
+                            {proj.repoSlug !== undefined ? <span className="agy-wsbar__repo-tag">{proj.repoSlug}</span> : null}
+                          </span>
+                          <span className="agy-wsbar__item-path"><bdi dir="ltr">{proj.path}</bdi></span>
+                        </span>
+                        {active ? <span className="agy-wsbar__check" aria-hidden="true">✓</span> : null}
+                      </button>
+                    )
+                  })}
+                </div>
               </div>
             ) : null}
 

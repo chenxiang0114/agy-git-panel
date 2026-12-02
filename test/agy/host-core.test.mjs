@@ -14,7 +14,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import { createNodeSubprocess } from '../../src/agy/host/subprocess.ts'
 import { createStateStore } from '../../src/agy/host/state-store.ts'
-import { createSnapshotDepsForWorkspace, isAllowedAutoWorkspace, resolveInitialWorkspace } from '../../src/agy/host/workspace.ts'
+import { createSnapshotDepsForWorkspace, discoverAgyProjects, isAllowedAutoWorkspace, readActiveWorkspaceRecord, resolveInitialWorkspace } from '../../src/agy/host/workspace.ts'
 import { createSuggestManager } from '../../src/agy/host/agy-llm.ts'
 import { DEFAULT_CONFIG, resolveWorkspace } from '../../src/host/core.ts'
 
@@ -280,10 +280,11 @@ describe('workspace resolver', () => {
   })
 
   test('dangerous hook entry is ignored', async () => {
+    const emptyProjects = tempDir('empty-projects-')
     for (const bad of ['/', homedir(), join(homedir(), '.gemini', 'config', 'plugins', 'agy-git-panel')]) {
       const dataDir = tempDir()
       writeFileSync(join(dataDir, 'active-workspace.json'), JSON.stringify({ workspace: bad }))
-      const res = await resolveInitialWorkspace({ dataDir, state: emptyState() })
+      const res = await resolveInitialWorkspace({ dataDir, projectsDir: emptyProjects, state: emptyState() })
       assert.deepEqual(res, { workspace: '', source: 'none' })
     }
   })
@@ -305,7 +306,7 @@ describe('workspace resolver', () => {
   })
 
   test('nothing usable → none', async () => {
-    const res = await resolveInitialWorkspace({ dataDir: tempDir(), state: emptyState() })
+    const res = await resolveInitialWorkspace({ dataDir: tempDir(), projectsDir: tempDir('empty-projects-'), state: emptyState() })
     assert.deepEqual(res, { workspace: '', source: 'none' })
   })
 
@@ -557,5 +558,38 @@ describe('bin/hook-workspace.mjs', () => {
     runHook({ cwd: ws }, { PLUGIN_DATA: dataDir })
     const res = await resolveInitialWorkspace({ dataDir, state: { config: DEFAULT_CONFIG, uiPrefs: {}, recentWorkspaces: [], pinnedWorkspaces: {} } })
     assert.deepEqual(res, { workspace: ws, source: 'hook' })
+    const rec = await readActiveWorkspaceRecord(dataDir)
+    assert.equal(rec?.workspace, ws)
+    assert.ok(typeof rec?.updatedAt === 'number' && rec.updatedAt > 0)
+  })
+
+  test('discoverAgyProjects prioritizes GitHub repos and skips non-git/sidecar entries', async () => {
+    const projectsDir = tempDir('agy-projects-')
+    const ghRepo = tempDir('gh-repo-')
+    const localRepo = tempDir('local-repo-')
+    mkdirSync(join(ghRepo, '.git'), { recursive: true })
+    writeFileSync(join(ghRepo, '.git', 'config'), '[remote "origin"]\n\turl = git@github.com:chenxiang0114/agy-git-panel.git\n')
+    mkdirSync(join(localRepo, '.git'), { recursive: true })
+    writeFileSync(join(localRepo, '.git', 'config'), '[remote "origin"]\n\turl = https://gitlab.example.com/team/app.git\n')
+
+    writeFileSync(join(projectsDir, 'p1.json'), JSON.stringify({
+      id: 'p1',
+      name: 'z-github',
+      projectResources: { resources: [{ gitFolder: { folderUri: pathToFileURL(ghRepo).href } }] },
+    }))
+    writeFileSync(join(projectsDir, 'p2.json'), JSON.stringify({
+      id: 'p2',
+      name: 'a-local',
+      projectResources: { resources: [{ gitFolder: { folderUri: pathToFileURL(localRepo).href } }] },
+    }))
+    writeFileSync(join(projectsDir, 'sidecar.json'), JSON.stringify({ id: 'sidecar', name: 'sidecar', projectResources: {} }))
+
+    const discovered = await discoverAgyProjects(projectsDir)
+    assert.equal(discovered.length, 2)
+    assert.equal(discovered[0].path, ghRepo)
+    assert.equal(discovered[0].isGithub, true)
+    assert.equal(discovered[0].repoSlug, 'chenxiang0114/agy-git-panel')
+    assert.equal(discovered[1].path, localRepo)
+    assert.equal(discovered[1].isGithub, false)
   })
 })

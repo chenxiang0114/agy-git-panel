@@ -21,7 +21,7 @@ import { stashSubTab, type SubTab } from '../../client/jump.js'
 import type { GitKey } from '../../client/locales.js'
 import { hydrateStorage } from './storage-shim.js'
 import { ContextMenuProvider, createContextMenusService, useAgyContextMenu } from './context-menu.js'
-import { createRpcBridge, type RpcBridge, type SuggestUnavailableInfo } from './rpc-bridge.js'
+import { createRpcBridge, type AgyProjectItem, type RpcBridge, type SuggestUnavailableInfo } from './rpc-bridge.js'
 import { createAgyCtx, pickLocale, type AgyAppFace, type AgyClientCtx } from './agy-ctx.js'
 import { WorkspaceBar, workspaceBarLabels } from './WorkspaceBar.js'
 import { SettingsModal } from './SettingsModal.js'
@@ -29,7 +29,7 @@ import { SettingsModal } from './SettingsModal.js'
 const APP_INFO = { name: 'agy-git-panel', version: '0.1.0' }
 /** How long to wait for the `git_panel_open` result before bootstrapping from `app_get_state`. */
 const BOOTSTRAP_WAIT_MS = 1500
-const FOLLOW_INTERVAL_MS = 5000
+const FOLLOW_INTERVAL_MS = 2500
 
 type Translate = (key: GitKey, params?: Record<string, string | number>) => string
 
@@ -38,6 +38,8 @@ interface Bootstrap {
   readonly workspaceSource: string
   readonly pinned: boolean
   readonly recentWorkspaces: readonly string[]
+  readonly agyProjects: readonly AgyProjectItem[]
+  readonly activeWorkspaceUpdatedAt: number
   readonly config: Record<string, unknown>
   readonly uiPrefs: Record<string, unknown>
   readonly initialTab: SubTab | null
@@ -63,6 +65,8 @@ function parseBootstrap(value: unknown): Bootstrap | null {
     workspaceSource: typeof value.workspaceSource === 'string' ? value.workspaceSource : 'none',
     pinned: value.pinned === true,
     recentWorkspaces: Array.isArray(value.recentWorkspaces) ? value.recentWorkspaces.filter((w): w is string => typeof w === 'string') : [],
+    agyProjects: Array.isArray(value.agyProjects) ? value.agyProjects.filter((p): p is AgyProjectItem => isRecord(p) && typeof p.path === 'string' && typeof p.name === 'string') : [],
+    activeWorkspaceUpdatedAt: typeof value.activeWorkspaceUpdatedAt === 'number' ? value.activeWorkspaceUpdatedAt : 0,
     config: value.config,
     uiPrefs: isRecord(value.uiPrefs) ? value.uiPrefs : {},
     initialTab: isSubTab(value.initialTab) ? value.initialTab : null,
@@ -129,7 +133,9 @@ const SHELL_CSS = `
 .agy-wsbar__item{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;text-align:left;padding:5px 6px;border:0;border-radius:6px;background:transparent;color:inherit;font:inherit;cursor:pointer}
 .agy-wsbar__item:hover,.agy-wsbar__item--active{background:var(--dsw-alias-interactive-bg-hover)}
 .agy-wsbar__item-main{display:flex;flex-direction:column;min-width:0}
+.agy-wsbar__item-title{display:flex;align-items:center;gap:6px;min-width:0}
 .agy-wsbar__item-name{font-weight:600;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.agy-wsbar__repo-tag{font-family:var(--dsw-font-mono);font-size:10px;padding:0 5px;border-radius:4px;background:var(--dsw-alias-bg-layer-2);border:1px solid var(--dsw-alias-border-l2);color:var(--dsw-alias-label-secondary);white-space:nowrap;flex-shrink:0}
 .agy-wsbar__item-path{font-family:var(--dsw-font-mono);font-size:11px;color:var(--dsw-alias-label-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .agy-wsbar__check{color:var(--dsw-alias-state-business-primary);font-weight:700;flex-shrink:0}
 .agy-wsbar__form{display:flex;gap:6px;padding-top:6px;border-top:1px solid var(--dsw-alias-border-l2)}
@@ -207,10 +213,12 @@ function Root({ app, ctx, bridge, t, initial, setCurrentWorkspace, registerBoots
   const quotes = useSyncExternalStore(ctx.quotes.subscribe, ctx.quotes.list)
   const [view, setView] = useState<WorkspaceView>({ workspace: initial.workspace, source: initial.workspaceSource, pinned: initial.pinned })
   const [recent, setRecent] = useState<readonly string[]>(initial.recentWorkspaces)
+  const [agyProjects, setAgyProjects] = useState<readonly AgyProjectItem[]>(initial.agyProjects)
   const [error, setError] = useState('')
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [fallback, setFallback] = useState<SuggestUnavailableInfo | null>(null)
   const viewRef = useRef(view)
+  const manualSwitchAtRef = useRef(0)
   viewRef.current = view
   setCurrentWorkspace(view.workspace)
   const caps = ctx.capabilities()
@@ -226,31 +234,29 @@ function Root({ app, ctx, bridge, t, initial, setCurrentWorkspace, registerBoots
     setError('')
   }, [setCurrentWorkspace])
 
-  /** User choice: switch and pin (manual switching stops following). */
+  /** User choice: switch workspace without permanently pinning, so future session switches still follow. */
   const switchManually = useCallback(async (path: string) => {
-    const res = await bridge.setWorkspace(path, true)
+    const res = await bridge.setWorkspace(path)
     if (!res.ok) {
       setError(res.error.message ?? res.error.code)
       return
     }
+    manualSwitchAtRef.current = Date.now()
     setRecent(res.recentWorkspaces)
-    adopt({ workspace: res.workspace, source: 'explicit', pinned: res.pinned })
+    if (res.agyProjects !== undefined) setAgyProjects(res.agyProjects)
+    adopt({ workspace: res.workspace, source: 'explicit', pinned: false })
   }, [adopt, bridge])
 
   const togglePin = useCallback(async () => {
     const current = viewRef.current
     if (current.workspace === '') return
-    const res = await bridge.setWorkspace(current.workspace, !current.pinned)
-    if (!res.ok) {
-      setError(res.error.message ?? res.error.code)
-      return
-    }
-    setRecent(res.recentWorkspaces)
-    setView((prev) => (prev.workspace === res.workspace ? { ...prev, pinned: res.pinned } : prev))
-    if (!res.pinned) {
+    const nextPinned = !current.pinned
+    setView((prev) => (prev.workspace === current.workspace ? { ...prev, pinned: nextPinned } : prev))
+    if (!nextPinned) {
       try {
         const state = await bridge.getState('interactive')
-        if (state.activeWorkspace !== '' && state.activeWorkspace !== res.workspace) {
+        if (state.agyProjects !== undefined) setAgyProjects(state.agyProjects)
+        if (state.activeWorkspace !== '' && state.activeWorkspace !== current.workspace) {
           const switched = await bridge.setWorkspace(state.activeWorkspace)
           if (switched.ok) {
             setRecent(switched.recentWorkspaces)
@@ -268,6 +274,7 @@ function Root({ app, ctx, bridge, t, initial, setCurrentWorkspace, registerBoots
     registerBootstrapHandler((b) => {
       ctx.config.replace(b.config)
       setRecent(b.recentWorkspaces)
+      setAgyProjects(b.agyProjects)
       const current = viewRef.current
       if (b.workspace !== '' && b.workspace !== current.workspace && (b.workspaceSource === 'explicit' || current.workspace === '' || !current.pinned)) {
         adopt({ workspace: b.workspace, source: b.workspaceSource, pinned: b.pinned }, b.initialTab)
@@ -278,30 +285,36 @@ function Root({ app, ctx, bridge, t, initial, setCurrentWorkspace, registerBoots
   }, [adopt, ctx, registerBootstrapHandler])
 
   // Follow the session's active workspace (hook-recorded) while not pinned.
-  // Edge-triggered: only a change of the active workspace moves the panel, so
-  // a workspace the agent opened explicitly is not overridden on the next tick.
   const followEnabled = !view.pinned && config.followSessionCheckout !== false
   useEffect(() => {
     if (!followEnabled) return undefined
     let lastSeen: string | undefined
+    let lastSeenAt = initial.activeWorkspaceUpdatedAt
     let alive = true
     const tick = async (): Promise<void> => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
-      let active: string
+      let state
       try {
-        active = (await bridge.getState('poll')).activeWorkspace
+        state = await bridge.getState('poll')
       } catch {
         return
       }
-      if (!alive || active === '') return
+      if (!alive) return
+      if (state.agyProjects !== undefined) setAgyProjects(state.agyProjects)
+      const active = state.activeWorkspace
+      const activeAt = state.activeWorkspaceUpdatedAt ?? 0
+      if (active === '') return
       const current = viewRef.current
       const changed = lastSeen !== undefined && active !== lastSeen
+      const newerActivity = activeAt > manualSwitchAtRef.current && activeAt > lastSeenAt
       const adoptFallback = current.workspace === '' || current.source === 'recent'
       lastSeen = active
-      if ((changed || adoptFallback) && active !== current.workspace && !current.pinned) {
+      if (activeAt > lastSeenAt) lastSeenAt = activeAt
+      if ((changed || newerActivity || adoptFallback) && active !== current.workspace && !current.pinned) {
         const res = await bridge.setWorkspace(active)
         if (!alive || !res.ok) return
         setRecent(res.recentWorkspaces)
+        if (res.agyProjects !== undefined) setAgyProjects(res.agyProjects)
         adopt({ workspace: res.workspace, source: 'hook', pinned: false })
       }
     }
@@ -343,6 +356,7 @@ function Root({ app, ctx, bridge, t, initial, setCurrentWorkspace, registerBoots
         pinned={view.pinned}
         following={followEnabled}
         recent={recent}
+        agyProjects={agyProjects}
         quoteCount={quotes.length}
         canQuote={caps.updateModelContext}
         canSendMessage={caps.message}
@@ -441,15 +455,17 @@ async function main(): Promise<void> {
       bootstrap = {
         workspace: st.resolved.workspace,
         workspaceSource: st.resolved.source,
-        pinned: st.state.pinnedWorkspaces[st.resolved.workspace] === true,
+        pinned: false,
         recentWorkspaces: st.state.recentWorkspaces,
+        agyProjects: st.agyProjects ?? [],
+        activeWorkspaceUpdatedAt: st.activeWorkspaceUpdatedAt ?? 0,
         config: st.state.config,
         uiPrefs: st.state.uiPrefs,
         initialTab: pendingTab,
         agyCliAvailable: st.agyCliAvailable,
       }
     } catch {
-      bootstrap = { workspace: '', workspaceSource: 'none', pinned: false, recentWorkspaces: [], config: {}, uiPrefs: {}, initialTab: null, agyCliAvailable: false }
+      bootstrap = { workspace: '', workspaceSource: 'none', pinned: false, recentWorkspaces: [], agyProjects: [], activeWorkspaceUpdatedAt: 0, config: {}, uiPrefs: {}, initialTab: null, agyCliAvailable: false }
     }
   }
   currentWorkspace = bootstrap.workspace

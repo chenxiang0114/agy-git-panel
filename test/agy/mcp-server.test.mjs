@@ -9,7 +9,7 @@
 import test, { after, before } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -33,7 +33,9 @@ function git(...args) {
 }
 
 function baseEnv(extra = {}) {
-  const env = { ...process.env, ...extra }
+  const emptyProjects = join(scratch, 'empty-projects')
+  mkdirSync(emptyProjects, { recursive: true })
+  const env = { ...process.env, AGY_GIT_PANEL_PROJECTS_DIR: emptyProjects, ...extra }
   delete env.AGY_GIT_PANEL_SUGGEST
   delete env.AGY_GIT_PANEL_HTML
   for (const [k, v] of Object.entries(extra)) env[k] = v

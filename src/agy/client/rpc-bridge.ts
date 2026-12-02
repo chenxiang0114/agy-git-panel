@@ -118,9 +118,20 @@ export interface HostState {
   readonly pinnedWorkspaces: Readonly<Record<string, boolean>>
 }
 
+export interface AgyProjectItem {
+  readonly id: string
+  readonly name: string
+  readonly path: string
+  readonly isGit: boolean
+  readonly isGithub: boolean
+  readonly repoSlug?: string
+}
+
 export interface GetStateResult {
   readonly state: HostState
   readonly activeWorkspace: string
+  readonly activeWorkspaceUpdatedAt?: number
+  readonly agyProjects?: readonly AgyProjectItem[]
   readonly resolved: { readonly workspace: string; readonly source: string }
   readonly agyCliAvailable: boolean
 }
@@ -130,7 +141,7 @@ export type SaveStateResult =
   | { readonly ok: false; readonly error: { readonly code: string; readonly message?: string } }
 
 export type SetWorkspaceResult =
-  | { readonly ok: true; readonly workspace: string; readonly pinned: boolean; readonly recentWorkspaces: readonly string[] }
+  | { readonly ok: true; readonly workspace: string; readonly pinned: boolean; readonly recentWorkspaces: readonly string[]; readonly agyProjects?: readonly AgyProjectItem[] }
   | { readonly ok: false; readonly error: { readonly code: string; readonly message?: string } }
 
 export interface ModelEntry {
