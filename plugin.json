@@ -1,0 +1,12 @@
+{
+  "name": "agy-git-panel",
+  "displayName": "Git Panel",
+  "description": "Antigravity IDE-style Git panel (MIT port of dsh-git-panel): branches & commit graph, staging/commit/amend, AI commit via local agy CLI, syntax-highlighted diffs & inline review comments, file browser & CodeMirror editor.",
+  "version": "0.1.0",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开 Git Panel 查看当前仓库的分支与未提交变更",
+    "在 Git Panel 里检查本次修改的 Diff 并添加行内评论",
+    "在 Git Panel 中浏览和编辑当前工作区文件"
+  ]
+}

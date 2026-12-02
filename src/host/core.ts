@@ -1,0 +1,1427 @@
+/**
+ * Workspace resolution + snapshot orchestration (framework-neutral).
+ */
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
+import type { GitRunResult, GitRunner } from './git.js'
+import type { AgentDefaultModelFace, LlmFace, SessionModelSelection } from './llm-face.js'
+import { commitFromFields, parseStatus, sumNumstat } from './parser.js'
+import { parseRemote } from './remote.js'
+import { snapshotFingerprint } from './snapshot-fingerprint.js'
+import { isSafeBranchName, isSafePath, isSafeRemoteName } from './validate.js'
+import { isOutwardSelector, isWithin, repoDirCertified, repoDirExternal, repoDirFor, scanRepos, samePath } from './repos.js'
+import { listWorkspaceFiles, scanCodeWorkspace } from './code-workspace.js'
+import type { CodeWorkspaceCacheEntry, CodeWorkspaceScan } from './code-workspace.js'
+import { checkoutGitDir, isOwnCheckout, parseWorktreePorcelain, worktreeCheckouts } from './worktrees.js'
+import type { WorktreeCheckout, WorktreeInfo } from './worktrees.js'
+import { MAX_BYTES_LIMITS, REPO_LIMITS, SUGGEST_LANGUAGE_DEFAULT, SUGGEST_LANGUAGES, SUGGEST_LIMITS, SUGGEST_PROMPT_MAX_BYTES, FULL_CHANGES_MAX } from './types.js'
+import type { ChangesViewMode, DiffViewMode, FontDelta, GraphStyle, GitChange, GitCommit, GitErrorCode, GitPanelPlacement, GitRemote, GitRepoEntry, GitRepoList, GitSnapshot, GitSnapshotResult, MarkerStyle, SuggestLanguage, TruncationReason, WorktreeStats } from './types.js'
+import { isMarkerStyle } from './types.js'
+
+export interface GitPanelConfig {
+  readonly timeoutMs: number
+  /** Per-command stdout cap; also the per-side image-diff and image-preview
+   * payload cap. Range 64 KiB – 64 MiB. */
+  readonly maxBytes: number
+  readonly maxChanges: number
+  readonly refreshIntervalMs: number
+  /** Probe worktrees and nested repositories for the repository list. Off →
+   * the list is the cwd's own repository alone (none when the cwd is not one). */
+  readonly detectCheckouts: boolean
+  /** Follow the session's live working directory into another checkout of its
+   * own repository. Off → the panel stays on the manual switch path (the
+   * behavior before ADR-0041). */
+  readonly followSessionCheckout: boolean
+  /** Ceiling for one repository list. Each certified worktree row takes a
+   * slot and the nested scan fills the rest; `.code-workspace` roots are
+   * explicit rather than detected and sit beyond it (ADR-0030). Range 10–100. */
+  readonly repoLimit: number
+  /** The file browser follows repository switches; off → it stays at the
+   * project root (the workspace the cwd belongs to). */
+  readonly filesFollowRepo: boolean
+  /** Picking a repository folds the repository list; off → the list stays open
+   * until its head line is clicked. */
+  readonly collapseReposOnPick: boolean
+  /** The file browser may edit allow-listed config / document files. */
+  readonly allowFileEdit: boolean
+  /** Fold Java/Kotlin package paths in the file browser: a run of single-child
+   * package directories becomes one dotted row, and the `src` skeleton is
+   * projected into `src/main/java`-style source roots. */
+  readonly compactPackages: boolean
+  /** Which `.code-workspace` file may certify repositories outside the cwd:
+   * `off` (default), `auto` (discover one in the cwd), or an explicit file
+   * name in the cwd. See ADR-0030. */
+  readonly codeWorkspace: string
+  /** Appearance of the input-bar git marker (issue #165). */
+  readonly markerStyle: MarkerStyle
+  /** Whether the Git Flow entries show in the branch list. The actions stay
+   * available to the host either way; this only hides the entry (see the About
+   * dialog's switch-off, which reports how to turn it back on). */
+  readonly flowEnabled: boolean
+  /** Where the panel is mounted: the view tab, the right sidebar, or both. */
+  readonly placement: GitPanelPlacement
+  /** Default diff layout the views open with (user can switch per-diff). */
+  readonly defaultDiffView: DiffViewMode
+  /** Changes-list presentation: flat rows or a directory tree. */
+  readonly changesView: ChangesViewMode
+  /** Commit-graph line style (parallel = VSCode-like, compact = git log). */
+  readonly graphStyle: GraphStyle
+  /** Panel font-size step: -1 / 0 / +1. */
+  readonly fontDelta: FontDelta
+  /** Whether the "AI suggest" button shows in the commit box. */
+  readonly suggestEnabled: boolean
+  /** Language the generated message is written in; `auto` follows repo history. */
+  readonly suggestLanguage: SuggestLanguage
+  /** Custom writing rules; empty selects the built-in instructions. */
+  readonly suggestPrompt: string
+  /** Invalid custom configuration blocks suggest only, not other Git queries. */
+  readonly suggestPromptInvalid?: true
+  /** Max diff bytes sent to the model; beyond this the diff is truncated. Range 16–512 KiB. */
+  readonly suggestMaxBytes: number
+  /** Model output token budget (reasoning tokens count against it on thinking models). Range 256–16384. */
+  readonly suggestMaxOutputTokens: number
+  /** Timeout for one suggest call. Range 5–120 s. */
+  readonly suggestTimeoutMs: number
+  /** Optional provider/model route override; absent → the agent default. */
+  readonly suggestProvider?: string
+  readonly suggestModel?: string
+  /** Adapter-owned effort for the fixed route; absent → omit from the request
+   * (the model / adapter default applies). Ignored when the route is not fixed. */
+  readonly suggestReasoningEffort?: string
+}
+
+export const DEFAULT_CONFIG: GitPanelConfig = {
+  timeoutMs: 8000,
+  maxBytes: MAX_BYTES_LIMITS.default,
+  maxChanges: 1000,
+  refreshIntervalMs: 30000,
+  detectCheckouts: true,
+  followSessionCheckout: true,
+  repoLimit: REPO_LIMITS.default,
+  filesFollowRepo: false,
+  collapseReposOnPick: false,
+  allowFileEdit: true,
+  compactPackages: true,
+  codeWorkspace: 'off',
+  markerStyle: 'pill',
+  flowEnabled: true,
+  placement: 'all',
+  defaultDiffView: 'unified',
+  changesView: 'flat',
+  graphStyle: 'parallel',
+  fontDelta: 0,
+  suggestEnabled: true,
+  suggestLanguage: SUGGEST_LANGUAGE_DEFAULT,
+  suggestPrompt: '',
+  suggestMaxBytes: SUGGEST_LIMITS.maxBytes.default,
+  suggestMaxOutputTokens: SUGGEST_LIMITS.maxOutputTokens.default,
+  suggestTimeoutMs: SUGGEST_LIMITS.timeoutMs.default,
+}
+
+export function normalizeConfig(raw: unknown): GitPanelConfig {
+  const c = (raw ?? {}) as Partial<GitPanelConfig>
+  // Migration: a profile written before #165 has no `markerStyle` and carries
+  // the boolean `showInputPill` instead. The field is declared without a
+  // schema default on purpose, so "unset" survives config resolution — that is
+  // the only signal distinguishing an old profile from one that chose the
+  // capsule explicitly.
+  const chosenStyle = unwrapVolatile((c as { markerStyle?: unknown }).markerStyle)
+  const legacyShown = readBool((c as { showInputPill?: unknown }).showInputPill, true)
+  // Positive integers only: 0 / fractional / non-finite fall back to the
+  // default, so a stray `maxChanges: 1.5` can't reach `slice(0, 1.5)`.
+  const num = (v: unknown, d: number): number =>
+    (typeof v === 'number' && Number.isFinite(v) && v >= 1 ? Math.floor(v) : d)
+  // Suggest limits are volatile, user-configurable fields: unwrap the
+  // schemastery `{ get() }` ref first (as readBool does — resolveConfig wraps
+  // every .volatile() field in one), then clamp a legal number into range;
+  // a silent default fallback would drop a live-edited value, and anything
+  // non-numeric falls back.
+  const clampLimit = (v: unknown, limit: { readonly min: number; readonly max: number; readonly default: number }): number => {
+    const raw = unwrapVolatile(v)
+    return typeof raw === 'number' && Number.isFinite(raw) ? Math.min(limit.max, Math.max(limit.min, Math.floor(raw))) : limit.default
+  }
+  // Provider/model overrides must be supplied together; a lone half is ignored
+  // so a mistyped profile degrades to the agent default route. The effort is
+  // only meaningful on a fixed route, so an unpaired config drops it too —
+  // no half-applied residual can survive a broken pair. All three are volatile:
+  // unwrap the `{ get() }` ref before the pair check, or a live-edited route
+  // never matches and suggest falls back to the session model.
+  const provider = unwrapVolatile(c.suggestProvider)
+  const model = unwrapVolatile(c.suggestModel)
+  const effort = unwrapVolatile(c.suggestReasoningEffort)
+  const route = typeof provider === 'string' && provider !== ''
+    && typeof model === 'string' && model !== ''
+    ? {
+      suggestProvider: provider,
+      suggestModel: model,
+      ...(typeof effort === 'string' && effort !== '' ? { suggestReasoningEffort: effort } : {}),
+    }
+    : {}
+  return {
+    timeoutMs: num(c.timeoutMs, DEFAULT_CONFIG.timeoutMs),
+    maxBytes: clampLimit(c.maxBytes, MAX_BYTES_LIMITS),
+    maxChanges: num(c.maxChanges, DEFAULT_CONFIG.maxChanges),
+    refreshIntervalMs: num(c.refreshIntervalMs, DEFAULT_CONFIG.refreshIntervalMs),
+    detectCheckouts: readBool(c.detectCheckouts, DEFAULT_CONFIG.detectCheckouts),
+    followSessionCheckout: readBool(c.followSessionCheckout, DEFAULT_CONFIG.followSessionCheckout),
+    repoLimit: clampLimit(c.repoLimit, REPO_LIMITS),
+    filesFollowRepo: readBool(c.filesFollowRepo, DEFAULT_CONFIG.filesFollowRepo),
+    collapseReposOnPick: readBool(c.collapseReposOnPick, DEFAULT_CONFIG.collapseReposOnPick),
+    allowFileEdit: readBool(c.allowFileEdit, DEFAULT_CONFIG.allowFileEdit),
+    compactPackages: readBool(c.compactPackages, DEFAULT_CONFIG.compactPackages),
+    codeWorkspace: readCodeWorkspace(c.codeWorkspace, DEFAULT_CONFIG.codeWorkspace),
+    markerStyle: chosenStyle === undefined
+      ? (legacyShown ? 'pill' : 'off')
+      : readMarkerStyle(chosenStyle, 'pill'),
+    flowEnabled: readBool(c.flowEnabled, DEFAULT_CONFIG.flowEnabled),
+    placement: readPlacement(c.placement, DEFAULT_CONFIG.placement),
+    defaultDiffView: readDiffView(c.defaultDiffView, DEFAULT_CONFIG.defaultDiffView),
+    changesView: readChangesView(c.changesView, DEFAULT_CONFIG.changesView),
+    graphStyle: readGraphStyle(c.graphStyle, DEFAULT_CONFIG.graphStyle),
+    fontDelta: readFontDelta(c.fontDelta),
+    suggestEnabled: readBool(c.suggestEnabled, DEFAULT_CONFIG.suggestEnabled),
+    suggestLanguage: readSuggestLanguage(c.suggestLanguage, DEFAULT_CONFIG.suggestLanguage),
+    ...readSuggestPrompt(c.suggestPrompt),
+    suggestMaxBytes: clampLimit(c.suggestMaxBytes, SUGGEST_LIMITS.maxBytes),
+    suggestMaxOutputTokens: clampLimit(c.suggestMaxOutputTokens, SUGGEST_LIMITS.maxOutputTokens),
+    suggestTimeoutMs: clampLimit(c.suggestTimeoutMs, SUGGEST_LIMITS.timeoutMs),
+    ...route,
+  }
+}
+
+/** Unwrap a schemastery volatile reference (`{ get() }`) to its live value;
+ * pass non-volatile values through unchanged. */
+function unwrapVolatile(value: unknown): unknown {
+  return value !== null && typeof value === 'object' && 'get' in value && typeof (value as { get: unknown }).get === 'function'
+    ? (value as { get(): unknown }).get()
+    : value
+}
+
+/**
+ * Read the panel-mount field, unwrapping a schemastery volatile ref. An
+ * unknown string (a hand-edited profile, or a value from a newer version)
+ * falls back to the default rather than mounting nowhere.
+ */
+export function readPlacement(value: unknown, fallback: GitPanelPlacement): GitPanelPlacement {
+  const raw = unwrapVolatile(value)
+  return raw === 'all' || raw === 'tab' || raw === 'sidebar' ? raw : fallback
+}
+
+/** Read the marker-appearance field, unwrapping a schemastery volatile ref.
+ * The schema rejects an unknown string before this runs, so the fallback only
+ * covers a hand-built config (tests) — the caller decides it, because a
+ * pre-#165 profile has to fall back to its own legacy switch instead. */
+export function readMarkerStyle(value: unknown, fallback: MarkerStyle): MarkerStyle {
+  const raw = unwrapVolatile(value)
+  return isMarkerStyle(raw) ? raw : fallback
+}
+
+/**
+ * Read the default-diff-view field, unwrapping a schemastery volatile ref. */
+export function readDiffView(value: unknown, fallback: DiffViewMode): DiffViewMode {
+  const raw = unwrapVolatile(value)
+  return raw === 'unified' || raw === 'split' ? raw : fallback
+}
+
+/** Read the changes-list view field, unwrapping a schemastery volatile ref. */
+export function readChangesView(value: unknown, fallback: ChangesViewMode): ChangesViewMode {
+  const raw = unwrapVolatile(value)
+  return raw === 'flat' || raw === 'tree' ? raw : fallback
+}
+
+/** Read the commit-graph style field, unwrapping a schemastery volatile ref. */
+export function readGraphStyle(value: unknown, fallback: GraphStyle): GraphStyle {
+  const raw = unwrapVolatile(value)
+  return raw === 'parallel' || raw === 'compact' ? raw : fallback
+}
+
+/** Read the panel font-size step, unwrapping a schemastery volatile ref. */
+export function readFontDelta(value: unknown): FontDelta {
+  const raw = unwrapVolatile(value)
+  return raw === -1 || raw === 1 ? raw : 0
+}
+
+/**
+ * Read the commit-message language field, unwrapping a schemastery volatile
+ * ref. An unknown string (a hand-edited profile, or a value from a newer
+ * version) falls back to the default rather than reaching the prompt.
+ */
+export function readSuggestLanguage(value: unknown, fallback: SuggestLanguage): SuggestLanguage {
+  const raw = unwrapVolatile(value)
+  return typeof raw === 'string' && (SUGGEST_LANGUAGES as readonly string[]).includes(raw)
+    ? raw as SuggestLanguage
+    : fallback
+}
+
+/** Normalize custom rules without making unrelated endpoints fail on bad config. */
+export function readSuggestPrompt(value: unknown): Pick<GitPanelConfig, 'suggestPrompt' | 'suggestPromptInvalid'> {
+  try {
+    const raw = unwrapVolatile(value)
+    if (raw === undefined) return { suggestPrompt: '' }
+    if (typeof raw === 'string') {
+      if (raw.trim() === '') return { suggestPrompt: '' }
+      if (Buffer.byteLength(raw, 'utf8') <= SUGGEST_PROMPT_MAX_BYTES) return { suggestPrompt: raw }
+    }
+  } catch {
+    // A failing volatile getter is invalid only for this optional AI feature.
+  }
+  return { suggestPrompt: '', suggestPromptInvalid: true }
+}
+
+/**
+ * Read a boolean config field, unwrapping a schemastery volatile reference
+ * (`{ get() }`) so a live-editable toggle reflects the latest value. Absent or
+ * unrecognized shapes fall back to the default.
+ */
+export function readBool(value: unknown, fallback: boolean): boolean {
+  const raw = unwrapVolatile(value)
+  return typeof raw === 'boolean' ? raw : fallback
+}
+
+/**
+ * Read the `.code-workspace` setting, unwrapping a schemastery volatile ref.
+ *
+ * The raw value is preserved (trimmed) rather than coerced to `off` when it
+ * looks wrong: a typo in the file name is the most likely user error, and a
+ * silent fallback would hide it. Classification happens per session, where the
+ * cwd is known and the result can be reported (`GitRepoList.codeWorkspace`) —
+ * no filesystem access happens for a shape that can never name a file.
+ */
+export function readCodeWorkspace(value: unknown, fallback: string): string {
+  const raw = unwrapVolatile(value)
+  if (typeof raw !== 'string') return fallback
+  const trimmed = raw.trim()
+  return trimmed === '' ? 'off' : trimmed
+}
+
+/** Host capabilities the snapshot needs, structurally injected. */
+export interface SnapshotDeps {
+  readonly run: GitRunner
+  readonly fs: {
+    realpath(path: string): Promise<string>
+    /** `isDirectory` / `isFile` report the *resolved* type (symlinks are followed). */
+    stat(path: string): Promise<{ mtimeMs: number; size: number; mode: number; isDirectory(): boolean; isFile(): boolean }>
+    /** The link itself, never followed: a dangling symlink has no `stat`, so
+     * this is the only way to see one. Rejects when nothing exists there. */
+    lstat(path: string): Promise<{ isFile(): boolean; isDirectory(): boolean; isSymbolicLink(): boolean }>
+    /** Raw bytes (no encoding) — image sides for the image-diff query. */
+    readFile(path: string): Promise<Buffer>
+    /**
+     * A symlink's target text, else null. git stores the LINK as the worktree
+     * blob (mode 120000), so the diff's new side is the target string, not the
+     * file it points at — following the link would describe a different file.
+     */
+    symlinkTarget(path: string): Promise<string | null>
+    /** One directory's entries (name + is-directory) — the file browser. */
+    readdir(path: string): Promise<ReadonlyArray<{ name: string; isDirectory: boolean }>>
+    /** Recursive remove (force) — untracked discards pass whole directories; temp-blob cleanup passes files. */
+    remove(path: string): Promise<void>
+    /** Create `path` exclusively (`wx`: fails when anything, including a
+     * symlink, already sits there), write `data`, and set the permission bits
+     * to exactly `mode` (no umask). The file-edit temp file. */
+    writeExclusive(path: string, data: Buffer, mode: number): Promise<void>
+    /** Atomically replace `to` with `from` (same directory). */
+    rename(from: string, to: string): Promise<void>
+    /** Remove one file (not a directory). The file-edit temp-file cleanup. */
+    unlink(path: string): Promise<void>
+    /** Whether this process may write `path` itself (`access(W_OK)`); false
+     * on any error. A `rename` only needs the directory to be writable, so the
+     * file-edit path asks this first to honour a read-only file. */
+    writable(path: string): Promise<boolean>
+  }
+  readonly sessions: {
+    liveCwd(sessionId: string): string | undefined
+    persistedMeta(sessionId: string): Promise<{ cwd?: string } | undefined>
+  }
+  readonly signal?: AbortSignal
+  /**
+   * Optional cwd+selector→root cache. Resolving the work-tree root runs a
+   * `git rev-parse` + `realpath` on every call; sharing this map across a
+   * session's snapshot/query/run calls collapses that to one spawn per distinct
+   * (cwd, repository) pair. The key is built by `rootCacheKey`, so the default
+   * repository and a nested one under the same cwd never alias.
+   */
+  readonly rootCache?: Map<string, string>
+  /**
+   * Optional negative cache (cwd+selector → expiry epoch ms), so a session whose
+   * directory is not a git repo does not spawn `rev-parse` on every 30s poll.
+   * Short-lived (see NEG_CACHE_MS) so a repo created under the cwd is picked up
+   * soon after.
+   */
+  /**
+   * Optional root→checkout-role cache. The role belongs to the checkout, not to
+   * this poll: a probe that timed out or answered garbage must not flip the
+   * marker (and the business fingerprint) back to the primary-checkout shape
+   * for one tick. Only a successful probe writes here; a failed one reuses the
+   * last answer for that root.
+   */
+  readonly checkoutRoles?: Map<string, 'main' | 'linked'>
+  readonly rootNegCache?: Map<string, number>
+  /**
+   * Optional cache for the `.code-workspace` scan, keyed by the realpath'd
+   * session cwd plus the file path and its mtime/size stamp. A rescan attempts
+   * up to `CODE_WORKSPACE_MAX_ATTEMPTS` folders and spawns `git rev-parse` for
+   * each attempt that passes the `.git` probe, at most `CODE_WORKSPACE_MAX_ROOTS`
+   * of which become roots; without this cache every 30-second snapshot of an
+   * external repository would repeat them. Entries expire (see
+   * `CODE_WORKSPACE_CACHE_TTL_MS`), so an edited file misses and a folder that
+   * did not resolve yet is probed again; a deleted file simply stops producing
+   * roots.
+   */
+  readonly codeWorkspaceCache?: Map<string, CodeWorkspaceCacheEntry>
+  /**
+   * Optional cache for the set of checkouts the cwd's repository owns
+   * (ADR-0035). Every request whose selector leaves the cwd asks that door, and
+   * the set only changes when the user runs `git worktree add` / `remove` /
+   * `prune`, so one `git worktree list` serves a short window instead of every
+   * diff and directory listing. Each entry carries the checkout's own identity
+   * (the git dir its `.git` resolves to) and is re-verified on every hit, so a
+   * path reused by a different repository is dropped rather than admitted; a
+   * read that failed is never cached, and the map is bounded.
+   */
+  readonly worktreeCache?: Map<string, WorktreeCertCacheEntry>
+  /**
+   * Optional per-request resolvers for the host model services (see
+   * llm-face.ts). Resolved on every suggest call — never frozen at
+   * construction — so a provider fiber that activates late or restarts is
+   * picked up. Absent in deployments without a model backend; the suggest
+   * endpoint then reports `llm-unavailable` instead of failing activation.
+   */
+  readonly getLlm?: () => LlmFace | undefined
+  readonly getAgentDefaultModel?: () => AgentDefaultModelFace | undefined
+  /** The session's durable model selection (projection next); undefined when
+   * the session has never selected a model. */
+  readonly getSessionModel?: (sessionId: string) => SessionModelSelection | undefined
+}
+
+/** Non-repo negative-cache lifetime; short so a freshly-created repo is seen. */
+const NEG_CACHE_MS = 15_000
+
+/** How long the certified-worktree set may answer requests before git is
+ * asked again (ADR-0035). The set changes only through `git worktree add` /
+ * `remove` / `prune`; a hit is re-verified against each checkout's own `.git`
+ * entry, and a selector the set refuses is retried once against a fresh read,
+ * so a window that has just gone stale costs a spawn instead of an error. */
+const WORKTREE_CERT_CACHE_MS = 15_000
+
+/** Ceiling on the certified set: a repository with hundreds of checkouts must
+ * not turn one selector into hundreds of realpath comparisons. Rows past it are
+ * listed as `uncertified` — the list reads its selectability from this set. */
+const WORKTREE_CERT_MAX = 64
+
+/** Ceiling on cached cwd entries: one per session directory, and a working
+ * tree that moves around must not grow the map without end. Matches the
+ * `.code-workspace` scan cache. */
+const WORKTREE_CERT_CACHE_MAX = 32
+
+/** One certified checkout: its root and the git dir its `.git` resolved to, so
+ * a later hit can tell "still this repository's checkout" from "same path, now
+ * some other repository". */
+export interface WorktreeCertCheckout {
+  readonly root: string
+  /** Git dir the `.git` entry resolved to; the identity, not the path. */
+  readonly gitdir: string
+  /** Whether this is the repository's primary work tree. */
+  readonly primary: boolean
+}
+
+/** One cached certification set, stamped with when it was read. */
+export interface WorktreeCertCacheEntry {
+  readonly at: number
+  readonly commonDir: string
+  readonly checkouts: readonly WorktreeCertCheckout[]
+}
+
+/**
+ * Parse every fetch remote from `git remote -v`, preserving the output order.
+ * Lines look like `origin\thttps://…\t(fetch)`; a remote appears once even when
+ * it has several fetch refspecs.
+ */
+export function parseFetchRemotes(stdout: string): GitRemote[] {
+  const byName = new Map<string, GitRemote>()
+  for (const line of stdout.split('\n')) {
+    const m = line.match(/^(\S+)\t(\S+)\s+\(fetch\)$/)
+    if (m === null) continue
+    const name = m[1]!
+    if (!byName.has(name)) byName.set(name, parseRemote(name, m[2]!))
+  }
+  return [...byName.values()]
+}
+
+/**
+ * Pick the primary remote from `git remote -v` output and parse its fetch URL.
+ * Prefers `origin`; otherwise the first remote listed. Lines look like
+ * `origin\thttps://…\t(fetch)` — only `(fetch)` rows are considered.
+ */
+export function parsePrimaryRemote(stdout: string): GitRemote | null {
+  const remotes = parseFetchRemotes(stdout)
+  if (remotes.length === 0) return null
+  return remotes.find((r) => r.name === 'origin') ?? remotes[0]!
+}
+
+/**
+ * mtime fan-out ceiling. `maxChangeMtime` spawns one `fs.stat` per changed
+ * file; on a work tree with thousands of changes — issue #16's pathological
+ * case, e.g. an un-ignored build/deps directory — that flooded the host every
+ * poll. Above this many total changes the mtime pass is skipped and the stats
+ * are marked `partial`; the cheap O(n) counts stay exact. The untracked line
+ * pass has its own, lower ceiling (UNTRACKED_NUMSTAT_LIMIT) because it spawns a
+ * git process per file.
+ */
+const STATS_FANOUT_LIMIT = 200
+
+/**
+ * Untracked line counts need one `git diff --no-index` subprocess per file,
+ * which is three orders of magnitude more expensive than the mtime fan-out's
+ * `fs.stat` (measured: 32 spawns ≈ 157ms, 150 ≈ 0.6–0.8s; 150 stats ≈ 0.35ms).
+ * With `--untracked-files=all` a brand-new directory turns into many file
+ * entries, so this fan-out gets its own, much lower ceiling: beyond it the
+ * untracked lines are omitted and the stats are marked partial instead of
+ * flooding the host on every poll.
+ */
+const UNTRACKED_NUMSTAT_LIMIT = 32
+
+export type WorkspaceResolution =
+  | { readonly ok: true; readonly root: string }
+  | { readonly ok: false; readonly failure: GitSnapshotResult & { ok: false } }
+
+/**
+ * Resolve a directory root for the file browser, which must work outside a git
+ * repository too. Inside a repo it is the work-tree top; otherwise it falls
+ * back to the session's cwd (realpath'd) so directory listing / file preview
+ * still function. Only a missing cwd is a hard failure.
+ *
+ * A selector that no longer names a repository reports the failure instead of
+ * browsing something else, so the file tree can never disagree with the picker.
+ * Failures that answer nothing about the selector — git missing — keep the cwd
+ * fallback: every listing would fail otherwise, with no way back to the default.
+ */
+export async function resolveBrowseRoot(
+  deps: SnapshotDeps,
+  sessionId: string,
+  repo?: string,
+  codeWorkspace: string = 'off',
+): Promise<{ ok: true; root: string; isGitRepo: boolean } | { ok: false; error: { code: GitErrorCode; message?: string } }> {
+  const ws = await resolveWorkspace(deps, sessionId, repo, codeWorkspace)
+  if (ws.ok) return { ok: true, root: ws.root, isGitRepo: true }
+  const err = ws.failure.error
+  // A selector the host cannot resolve is the picker's own stale state: browsing
+  // the cwd instead would show a tree the list does not mark as selected.
+  if (err.code === 'invalid-repo') return { ok: false, error: mapWorkspaceFailure(ws.failure) }
+  // Both "not a git repo" and "git not installed" still browse the cwd: in the
+  // former git told us it's not a repo, in the latter git never ran at all, but
+  // either way the directory listing / file preview run off the plain cwd. A
+  // selector backed by a missing git lands here too — no entry could be
+  // confirmed, and the browser would otherwise be dead on every path.
+  if ((err.code === 'not-a-git-repo' || err.code === 'git-unavailable') && 'cwd' in err && err.cwd !== undefined && err.cwd !== '') {
+    try {
+      return { ok: true, root: await deps.fs.realpath(err.cwd), isGitRepo: false }
+    } catch {
+      return { ok: false, error: { code: 'git-error' } }
+    }
+  }
+  return { ok: false, error: mapWorkspaceFailure(ws.failure) }
+}
+
+/** Run `git rev-parse --show-toplevel` in `dir` and return its realpath, or
+ * null when git cannot answer. Used to confirm that a `.code-workspace` folder
+ * really is a work-tree top. */
+async function gitToplevel(deps: SnapshotDeps, dir: string): Promise<string | null> {
+  const probe = await probeToplevel(deps, dir)
+  if (probe === null || probe === false) return null
+  return await deps.fs.realpath(probe).catch(() => probe)
+}
+
+/** `git rev-parse --show-toplevel` in `dir`: the raw top, false when git
+ * answered that `dir` is in no work tree, null when git itself could not
+ * answer (missing, cancelled, timed out). */
+async function probeToplevel(deps: SnapshotDeps, dir: string): Promise<string | false | null> {
+  const probe = await runCommand(deps.run, ['git', 'rev-parse', '--show-toplevel'], dir, 'toplevel', deps.signal)
+  if ('failure' in probe) return null
+  if (probe.run.cancelled || probe.run.timedOut) return null
+  const out = probe.run.exitCode === 0 ? probe.run.stdout.trim() : ''
+  return out === '' ? false : out
+}
+
+/** External repository roots the session's `.code-workspace` file certifies. */
+export async function sessionExternalRoots(
+  deps: SnapshotDeps,
+  cwd: string,
+  codeWorkspace: string,
+): Promise<CodeWorkspaceScan> {
+  return scanCodeWorkspace(
+    deps.fs,
+    (dir) => gitToplevel(deps, dir),
+    cwd,
+    codeWorkspace,
+    deps.codeWorkspaceCache,
+  )
+}
+
+/**
+ * Whether the session's cwd belongs to a repository at all. The certified door
+ * (ADR-0035) speaks for the cwd's own repository, so its refusal is evidence
+ * only where there is one; in a plain directory (the hub layout) there are no
+ * worktree records, and "could not read them" is not "unknown". Null = git
+ * itself could not answer. The default repository's own resolution is cached
+ * per cwd and is normally in by now, so git only runs when it is not.
+ */
+async function cwdHasRepository(deps: SnapshotDeps, cwd: string): Promise<boolean | null> {
+  const key = rootCacheKey(cwd, '')
+  if (deps.rootCache?.get(key) !== undefined) return true
+  const negAt = deps.rootNegCache?.get(key)
+  if (negAt !== undefined && Date.now() < negAt) return false
+  const probe = await probeToplevel(deps, cwd)
+  return probe === null ? null : probe !== false
+}
+
+/**
+ * Whether a selector every door refused is gone for good ('definitive': the
+ * refusal may be cached and the client forgets the pick) or only went
+ * unanswered ('unverified'). A refusal is unverified only where a door that
+ * could have admitted the selector did not get to answer:
+ *
+ * - The outer doors only ever admit an existing directory outside the cwd, so
+ *   a selector that resolves to nothing, or back inside the cwd (`repoDirFor`
+ *   already refused it), is refused by every door no matter what they read.
+ * - The workspace-file door (ADR-0030) only takes outward selectors, so its
+ *   allow-list matters only for those; it could not be built when the setting
+ *   names a missing or unreadable file, or several candidates leave it open.
+ * - The certified door (ADR-0035) did not answer when the fresh worktree read
+ *   failed, unless the cwd belongs to no repository and the door has nothing to
+ *   read. Its check comes last: it may cost a git run.
+ */
+async function refusalKind(
+  deps: SnapshotDeps,
+  cwd: string,
+  rel: string,
+  allowListUnknown: boolean,
+  certifiedAnswered: boolean,
+): Promise<'definitive' | 'unverified'> {
+  const origin = await deps.fs.realpath(cwd).catch(() => cwd)
+  const target = await deps.fs.realpath(resolve(origin, rel)).catch(() => null)
+  if (target === null || isWithin(origin, target)) return 'definitive'
+  if (allowListUnknown && isOutwardSelector(rel)) return 'unverified'
+  if (certifiedAnswered) return 'definitive'
+  return (await cwdHasRepository(deps, cwd)) === false ? 'definitive' : 'unverified'
+}
+
+/** The session's cwd: the live session header first, then the persisted one. */
+export async function resolveSessionCwd(
+  deps: SnapshotDeps,
+  sessionId: string,
+): Promise<{ readonly ok: true; readonly cwd: string } | { readonly ok: false; readonly failure: GitSnapshotResult & { ok: false } }> {
+  let cwd = deps.sessions.liveCwd(sessionId)
+  if (cwd === undefined || cwd === '') {
+    const meta = await deps.sessions.persistedMeta(sessionId)
+    cwd = meta?.cwd
+  }
+  if (cwd === undefined || cwd === '') {
+    return { ok: false, failure: { ok: false, error: { code: 'cwd-unavailable', sessionId } } }
+  }
+  return { ok: true, cwd }
+}
+
+/**
+ * Cache key for one (cwd, repository) pair. NUL cannot occur in either half, so
+ * the default repository ('') and a nested one never collide with each other or
+ * with a longer path.
+ */
+function rootCacheKey(cwd: string, repo: string): string {
+  return repo === '' ? cwd : cwd + '\u0000' + repo
+}
+
+/**
+ * Resolve the git work-tree root for a session's cwd.
+ *
+ * 'repo' selects which repository (see GitRepoEntry): absent or '' keeps the
+ * original behavior — git walks up from the cwd to the enclosing top, which may
+ * be a parent of the cwd. A non-empty selector must name a work-tree *top*
+ * inside the cwd: an ordinary subdirectory of a repository is rejected rather
+ * than silently resolving to its parent, because the repository list only ever
+ * offers tops.
+ */
+export async function resolveWorkspace(
+  deps: SnapshotDeps,
+  sessionId: string,
+  repo?: string,
+  codeWorkspace: string = 'off',
+): Promise<WorkspaceResolution> {
+  const resolved = await resolveSessionCwd(deps, sessionId)
+  if (!resolved.ok) return resolved
+  const cwd = resolved.cwd
+  const rel = repo ?? ''
+  const key = rootCacheKey(cwd, rel)
+  const outward = isOutwardSelector(rel)
+  // A selector that leaves the cwd is certified by a `.code-workspace` file the
+  // user can edit, so a cached positive answer could outlive the entry that
+  // justified it (`rootCache` has no TTL). Those selectors skip the positive
+  // cache; the short-lived negative one still applies.
+  if (!outward) {
+    const cached = deps.rootCache?.get(key)
+    if (cached !== undefined) return { ok: true, root: cached }
+  }
+  const negAt = deps.rootNegCache?.get(key)
+  if (negAt !== undefined) {
+    if (Date.now() < negAt) {
+      return { ok: false, failure: { ok: false, error: rel === '' ? { code: 'not-a-git-repo', cwd } : { code: 'invalid-repo', cwd } } }
+    }
+    deps.rootNegCache?.delete(key)
+  }
+  // Where git runs: the cwd itself for the default repository, or the selected
+  // checkout's real directory. Three doors lead out of the cwd: a plain nested
+  // directory (`repoDirFor`); a root the session's `.code-workspace` file
+  // certifies (`repoDirExternal`, ADR-0030); and a checkout `git worktree list`
+  // reports for the session's own repository (`repoDirCertified`, ADR-0035) —
+  // the last one is what lets a session reach a worktree created outside its
+  // cwd. Every door answers by realpath equality, so a wire value cannot name
+  // an arbitrary directory.
+  let start = cwd
+  if (rel !== '') {
+    const nested = await repoDirFor(deps.fs, cwd, rel)
+    if (nested.ok) start = nested.dir
+    else {
+      const external = await sessionExternalRoots(deps, cwd, codeWorkspace)
+      const admitted = await repoDirExternal(deps.fs, cwd, rel, external.roots.map((root) => root.root))
+      // The allow-list the workspace file would build is unavailable when the
+      // setting names a file that is missing, unreadable (or still being
+      // written), or when several candidates leave the choice open. A folder
+      // that file certifies may still exist, so a refusal then is not evidence
+      // that the selector is gone - only that this door could not answer.
+      const allowListUnknown = external.state === 'missing' || external.state === 'invalid' || external.state === 'ambiguous'
+      if (admitted.ok) start = admitted.dir
+      else {
+        const checkouts = await certifiedCheckouts(deps, cwd)
+        let certified = checkouts === null
+          ? { ok: false as const }
+          : await repoDirCertified(deps.fs, cwd, rel, checkouts.map((entry) => entry.root))
+        let certifiedAnswered = checkouts !== null
+        if (!certified.ok) {
+          // Either the row was created after this window's records were read
+          // (`git worktree add` from a terminal, or the row itself arriving one
+          // request earlier), or git never answered. One fresh read settles it
+          // before the selector is called invalid and a negative cache arms.
+          const fresh = await certifiedCheckouts(deps, cwd, { fresh: true })
+          certified = fresh === null
+            ? { ok: false as const }
+            : await repoDirCertified(deps.fs, cwd, rel, fresh.map((entry) => entry.root))
+          certifiedAnswered = fresh !== null
+        }
+        if (!certified.ok) {
+          // Only a definitive refusal is remembered, here and by the client: an
+          // unanswered door would otherwise refuse the row for a whole window,
+          // and retire the tab's remembered pick, on no evidence.
+          const kind = await refusalKind(deps, cwd, rel, allowListUnknown, certifiedAnswered)
+          if (kind === 'unverified') {
+            return { ok: false, failure: { ok: false, error: { code: 'invalid-repo', cwd, unverified: true } } }
+          }
+          deps.rootNegCache?.set(key, Date.now() + NEG_CACHE_MS)
+          return { ok: false, failure: { ok: false, error: { code: 'invalid-repo', cwd } } }
+        }
+        start = certified.dir
+      }
+    }
+  }
+  const top = await runCommand(deps.run, ['git', 'rev-parse', '--show-toplevel'], start, 'toplevel', deps.signal)
+  if ('failure' in top) {
+    // Spawn-level failure (git missing / not on PATH): keep the cwd on the
+    // failure so the browse-root fallback and the "git not installed" probe
+    // can still work without git.
+    return { ok: false, failure: { ok: false, error: { ...mapRunFailure(top.failure), cwd } } }
+  }
+  if (top.run.cancelled) return { ok: false, failure: { ok: false, error: { code: 'cancelled' } } }
+  if (top.run.timedOut) return { ok: false, failure: { ok: false, error: { code: 'timeout' } } }
+  const out = top.run.exitCode === 0 ? top.run.stdout.trim() : ''
+  if (out === '') {
+    deps.rootNegCache?.set(key, Date.now() + NEG_CACHE_MS)
+    return { ok: false, failure: { ok: false, error: rel === '' ? { code: 'not-a-git-repo', cwd } : { code: 'invalid-repo', cwd } } }
+  }
+  let root = out
+  try {
+    root = await deps.fs.realpath(out)
+  } catch {
+    // realpath failed (e.g. permissions) — keep the raw path already in root.
+  }
+  // A selector addresses a repository root, so git must resolve to that very
+  // directory: an ancestor here means the selector named a plain subdirectory.
+  if (rel !== '' && !samePath(root, start)) {
+    deps.rootNegCache?.set(key, Date.now() + NEG_CACHE_MS)
+    return { ok: false, failure: { ok: false, error: { code: 'invalid-repo', cwd } } }
+  }
+  // An outward selector is deliberately never read back from this cache, so
+  // writing it would only accumulate dead entries in a map without a TTL.
+  if (!outward) deps.rootCache?.set(key, root)
+  return { ok: true, root }
+}
+
+/**
+ * Every checkout of the repository the session's cwd belongs to, from
+ * `git worktree list --porcelain -z` (NUL-separated, so a path holding a
+ * newline parses). A git that predates `-z` (< 2.36) refuses the flag; the
+ * newline form is the fallback there. Any other failure — git missing,
+ * unexpected output — returns no rows at all: the caller then lists only what
+ * the filesystem scan finds, which is exactly a workspace without worktrees.
+ * `answered` is false then (and when the records could not be certified), so
+ * the list can say that a missing row is not evidence of a removed checkout.
+ */
+async function workspaceWorktrees(
+  deps: SnapshotDeps,
+  cwd: string,
+  root: string,
+): Promise<{ readonly rows: readonly WorktreeCheckout[]; readonly answered: boolean }> {
+  const infos = await readWorktreeInfos(deps, root)
+  if (infos === null) return { rows: [], answered: false }
+  if (infos.length === 0) return { rows: [], answered: true }
+  // Rows outside the cwd are selectable exactly when the door will admit them,
+  // so the list asks the same question the door asks (ADR-0035). A cwd whose
+  // records all sit inside it needs no certification at all.
+  const escapes = infos.some((info) => info.path !== '' && !isWithin(cwd, info.path))
+  const checkouts = escapes ? await certifiedCheckouts(deps, cwd, { infos }) : []
+  // "git did not answer" is not "nothing is certified": assume nothing is, so
+  // the rows say unchoosable instead of promising a switch that would fail.
+  const rows = await worktreeCheckouts(deps.fs, cwd, root, infos, (checkouts ?? []).map((entry) => entry.root))
+  return { rows, answered: checkouts !== null }
+}
+
+/**
+ * The repository's own checkout records, or null when git did not answer.
+ *
+ * `null` is not "no worktrees": a cancelled request (the panel closed, the
+ * session switched) looks exactly like an empty repository if both collapse to
+ * `[]`, and caching that answer would refuse every cwd-external row for a whole
+ * window. Callers treat `null` as "unknown, ask again later".
+ */
+export async function readWorktreeInfos(deps: SnapshotDeps, root: string): Promise<readonly WorktreeInfo[] | null> {
+  let run = await runCommand(deps.run, ['git', 'worktree', 'list', '--porcelain', '-z'], root, 'worktrees', deps.signal)
+  if ('failure' in run) return null
+  if (run.run.cancelled || run.run.timedOut) return null
+  if (run.run.exitCode !== 0) {
+    run = await runCommand(deps.run, ['git', 'worktree', 'list', '--porcelain'], root, 'worktrees', deps.signal)
+    if ('failure' in run) return null
+    if (run.run.cancelled || run.run.timedOut || run.run.exitCode !== 0) return null
+  }
+  return parseWorktreePorcelain(run.run.stdout)
+}
+
+/** The common git dir of the repository the cwd belongs to, as a realpath;
+ * null when git cannot name one. Every worktree of a repository shares it, and
+ * a linked worktree's `.git` file points into its `worktrees/` records. */
+export async function gitCommonDir(deps: SnapshotDeps, cwd: string): Promise<string | null> {
+  const run = await runCommand(deps.run, ['git', 'rev-parse', '--git-common-dir'], cwd, 'common-dir', deps.signal)
+  if ('failure' in run) return null
+  if (run.run.cancelled || run.run.timedOut || run.run.exitCode !== 0) return null
+  const out = run.run.stdout.trim()
+  if (out === '') return null
+  // git prints it relative to the cwd it ran in (`.git`, `../other/.git`).
+  const absolute = isAbsolute(out) ? out : resolve(cwd, out)
+  return await deps.fs.realpath(absolute).catch(() => null)
+}
+
+/** Whether a cached checkout still is what it was: same path, same git dir, and
+ * still one of the repository's records. Cheap (one `stat` plus one `readFile`
+ * per checkout) and it is what keeps a reused path out. */
+async function stillOwned(deps: SnapshotDeps, entry: WorktreeCertCacheEntry): Promise<boolean> {
+  for (const checkout of entry.checkouts) {
+    if (!(await isOwnCheckout(deps.fs, entry.commonDir, checkout.root, checkout.primary))) return false
+    const dir = await checkoutGitDir(deps.fs, checkout.root)
+    if (dir === null || !samePath(dir, checkout.gitdir)) return false
+  }
+  return true
+}
+
+/** Build the certified set from records, verifying each one's own `.git` entry
+ * (`isOwnCheckout`) instead of trusting the record. A copied repository, whose
+ * records still name the old machine's checkouts, and a hand-written record
+ * both drop out here. Capped so one selector cannot compare hundreds of paths. */
+async function buildCheckouts(
+  deps: SnapshotDeps,
+  commonDir: string,
+  infos: readonly WorktreeInfo[],
+): Promise<readonly WorktreeCertCheckout[]> {
+  const checkouts: WorktreeCertCheckout[] = []
+  for (let i = 0; i < infos.length; i++) {
+    const info = infos[i]!
+    if (info.bare) continue
+    if (checkouts.length >= WORKTREE_CERT_MAX) break
+    const primary = i === 0
+    if (!(await isOwnCheckout(deps.fs, commonDir, info.path, primary))) continue
+    const real = await deps.fs.realpath(info.path).catch(() => null)
+    if (real === null || checkouts.some((entry) => samePath(entry.root, real))) continue
+    const gitdir = await checkoutGitDir(deps.fs, real)
+    if (gitdir === null) continue
+    checkouts.push({ root: real, gitdir, primary })
+  }
+  return checkouts
+}
+
+/**
+ * Every checkout the cwd's repository owns, from `git worktree list` plus each
+ * checkout's own `.git` entry, cached briefly. This is the certification source
+ * of the third door: a worktree created outside the cwd is a row the user can
+ * act on (ADR-0035), and the primary work tree stays reachable for a session
+ * that moved into a linked one.
+ *
+ * A record is not evidence on its own — git replays the path written in
+ * `.git/worktrees/<id>/gitdir`, a plain writable file — so membership is
+ * decided by `isOwnCheckout`, and the cache re-verifies it on every hit. A
+ * failed read is never cached, `fresh` skips the cache read (used after a
+ * refusal, so a `git worktree add` from moments ago is not punished for a whole
+ * window), and `infos` lets the list path share the records it already read.
+ */
+async function certifiedCheckouts(
+  deps: SnapshotDeps,
+  cwd: string,
+  options: { readonly fresh?: boolean; readonly infos?: readonly WorktreeInfo[] } = {},
+): Promise<readonly WorktreeCertCheckout[] | null> {
+  const key = await deps.fs.realpath(cwd).catch(() => cwd)
+  if (options.fresh !== true) {
+    const cached = deps.worktreeCache?.get(key)
+    if (cached !== undefined && Date.now() - cached.at < WORKTREE_CERT_CACHE_MS) {
+      if (await stillOwned(deps, cached)) return cached.checkouts
+      // Same paths, different repositories: the window is over, not the answer.
+      deps.worktreeCache?.delete(key)
+    }
+  }
+  // `null` is "git did not answer": the caller must not read it as an empty
+  // repository, and must not remember the refusal either - a cancelled request
+  // is not evidence that a checkout does not exist.
+  const infos = options.infos ?? (await readWorktreeInfos(deps, cwd))
+  if (infos === null) return null
+  const commonDir = await gitCommonDir(deps, cwd)
+  if (commonDir === null) return null
+  const checkouts = await buildCheckouts(deps, commonDir, infos)
+  const cache = deps.worktreeCache
+  if (cache !== undefined) {
+    if (cache.size >= WORKTREE_CERT_CACHE_MAX && !cache.has(key)) cache.clear()
+    cache.set(key, { at: Date.now(), commonDir, checkouts })
+  }
+  return checkouts
+}
+
+/** Selectable worktree rows first (the ones the user can act on), then the
+ * disabled ones, each group by path so the switcher order is stable. */
+function bySelectabilityThenPath(a: WorktreeCheckout, b: WorktreeCheckout): number {
+  const ad = a.disabled !== undefined ? 1 : 0
+  const bd = b.disabled !== undefined ? 1 : 0
+  if (ad !== bd) return ad - bd
+  return a.path < b.path ? -1 : a.path > b.path ? 1 : 0
+}
+
+/**
+ * Repositories a session's cwd offers: the repository the cwd belongs to (when
+ * it does) plus — when `detectCheckouts` is on — every checkout below it: the
+ * worktrees `git worktree list` certifies (unbounded in depth, and honest about
+ * branches / locks / lost directories) and the nested repositories the
+ * filesystem scan finds. The scan is filesystem-only — a '.git' entry is the
+ * marker — so it still works when git cannot run at all. Both probes are off
+ * with `detectCheckouts`: neither `git worktree list` nor the scan runs, and
+ * the list is the cwd's own repository alone. `resultLimit` is the switcher's
+ * ceiling for this list (config `repoLimit`, clamped by normalizeConfig; tests
+ * shrink it to exercise the truncation paths).
+ */
+export async function listSessionRepos(
+  deps: SnapshotDeps,
+  sessionId: string,
+  detectCheckouts: boolean,
+  resultLimit: number = REPO_LIMITS.default,
+  codeWorkspace: string = 'off',
+): Promise<{ readonly ok: true; readonly value: GitRepoList } | { readonly ok: false; readonly error: { readonly code: GitErrorCode; readonly message?: string } }> {
+  const resolved = await resolveSessionCwd(deps, sessionId)
+  if (!resolved.ok) return { ok: false, error: mapWorkspaceFailure(resolved.failure) }
+  const cwd = await deps.fs.realpath(resolved.cwd).catch(() => resolved.cwd)
+  const repos: GitRepoEntry[] = []
+  const workspace = await resolveWorkspace(deps, sessionId)
+  const probe = workspace.ok && detectCheckouts ? await workspaceWorktrees(deps, cwd, workspace.root) : undefined
+  const worktrees = probe?.rows ?? []
+  // A cwd git could not place (missing, timed out, cancelled) may still own
+  // worktrees the probe never got to list; "not a repository" is an answer.
+  const worktreesAnswered = probe !== undefined
+    ? probe.answered
+    : workspace.ok || !detectCheckouts || workspace.failure.error.code === 'not-a-git-repo'
+  const linked = worktrees.filter((w) => w.path !== '').sort(bySelectabilityThenPath)
+  const own = worktrees.find((w) => w.path === '')
+  if (workspace.ok) {
+    repos.push({
+      path: '',
+      root: workspace.root,
+      name: basename(workspace.root),
+      kind: 'workspace',
+      ...(own !== undefined
+        ? { role: own.role, branch: own.branch, ...(own.locked ? { locked: true } : {}) }
+        : {}),
+    })
+  }
+  for (const w of linked) {
+    repos.push({
+      path: w.path,
+      root: w.root,
+      name: w.name,
+      kind: 'nested',
+      role: w.role,
+      branch: w.branch,
+      ...(w.disabled !== undefined ? { disabled: w.disabled } : {}),
+      ...(w.locked ? { locked: true } : {}),
+    })
+  }
+  // Every worktree row is authoritative and listed whole; the filesystem scan
+  // fills what is left of the ceiling. A directory git already claimed as a
+  // worktree is that worktree's row, not a foreign repository — the scanner
+  // reads its `.git` file like any other — so the scan runs with room for the
+  // claimed hits and the cap applies after they are dropped: a shallow worktree
+  // must not use up a slot a deeper repository needs.
+  const scanLimit = Math.max(0, resultLimit - linked.length)
+  const claimed: readonly string[] = worktrees
+    .filter((w) => w.path !== '' && w.disabled === undefined)
+    .map((w) => w.root)
+  const scanned = detectCheckouts && scanLimit > 0
+    ? await scanRepos(deps.fs, cwd, { resultLimit: scanLimit + claimed.length + (workspace.ok ? 1 : 0) })
+    : []
+  let foreign = 0
+  for (const found of scanned) {
+    if (foreign >= scanLimit) break
+    // The scanner only descends into children, but a symlinked or
+    // case-insensitive path can still alias the workspace root; identity is
+    // the realpath.
+    if (workspace.ok && samePath(found.root, workspace.root)) continue
+    if (claimed.some((root) => samePath(found.root, root))) continue
+    repos.push({ path: found.path, root: found.root, name: found.name, kind: 'nested', role: 'repo' })
+    foreign += 1
+  }
+  // Roots a `.code-workspace` file certifies sit outside the cwd, so neither
+  // probe above can find them. They are explicit rather than detected, which is
+  // why `detectCheckouts` does not gate them; the setting is itself opt-in and
+  // every entry still has to survive git's own toplevel check. The same scan
+  // reports whether the file was recognised, so a typo in the setting surfaces
+  // as a state instead of an unexplained empty list. With the setting `off` the
+  // cwd is still probed for candidate files: the switcher offers to turn the
+  // feature on from the row the user is already looking at (ADR-0035), which is
+  // what made it undiscoverable — the state never enables anything by itself.
+  let recognition: GitRepoList['codeWorkspace']
+  if (codeWorkspace !== 'off') {
+    const external = await sessionExternalRoots(deps, cwd, codeWorkspace)
+    for (const root of external.roots) {
+      const existing = repos.findIndex((entry) => samePath(entry.root, root.root))
+      if (existing >= 0) {
+        // The workspace file may name a checkout the list already carries (a
+        // worktree of the session's own repository). Its `folders[].name` is
+        // the label the user chose in the editor, so it wins over the
+        // directory-name row already there.
+        const entry = repos[existing]!
+        if (root.label !== undefined && entry.label === undefined) repos[existing] = { ...entry, label: root.label }
+        continue
+      }
+      repos.push({
+        path: root.path,
+        root: root.root,
+        name: root.name,
+        kind: 'external',
+        role: 'repo',
+        ...(root.label !== undefined ? { label: root.label } : {}),
+      })
+    }
+    if (external.state !== undefined) {
+      recognition = {
+        state: external.state,
+        ...(external.file !== null ? { file: external.file } : {}),
+        // Which check refused the file, for `invalid` — the state alone cannot
+        // say whether the setting or the file is at fault.
+        ...(external.reason !== undefined ? { reason: external.reason } : {}),
+        // How many roots the file actually produced. The client cannot infer
+        // this from the rows: a root this list already carried (a worktree of
+        // the session's own repository) is merged into that row rather than
+        // added as `kind: 'external'`, so "no external row" does not mean "the
+        // file yielded nothing" (ADR-0035).
+        ...(external.state === 'applied' ? { roots: external.roots.length } : {}),
+      }
+    }
+  } else {
+    const candidates = await listWorkspaceFiles(deps.fs, cwd)
+    if (candidates.length > 0) {
+      recognition = {
+        state: 'available',
+        count: candidates.length,
+        ...(candidates.length === 1 ? { file: candidates[0]! } : {}),
+      }
+    }
+  }
+  return {
+    ok: true,
+    value: {
+      cwd,
+      repos,
+      worktrees: worktreesAnswered ? 'ok' : 'failed',
+      ...(recognition !== undefined ? { codeWorkspace: recognition } : {}),
+    },
+  }
+}
+
+/** Run one git command; a spawn-level failure returns { failure }.
+ * `stdin` may carry data and/or extra child env entries (merged onto the runner's
+ * base env) — the temp-index commit needs both. */
+export async function runCommand(
+  runner: GitRunner,
+  argv: readonly string[],
+  cwd: string,
+  _label: string,
+  signal?: AbortSignal,
+  stdin?: string | { readonly data?: string; readonly env?: Readonly<Record<string, string | undefined>> },
+  extra?: { readonly collectMaxBytes?: number },
+): Promise<{ run: Awaited<ReturnType<GitRunner['run']>> } | { failure: unknown }> {
+  const data = typeof stdin === 'string' ? stdin : stdin?.data
+  const env = typeof stdin === 'string' ? undefined : stdin?.env
+  try {
+    const run = await runner.run(argv, {
+      cwd,
+      ...(signal ? { signal } : {}),
+      ...(data !== undefined ? { stdinData: data } : {}),
+      ...(env !== undefined ? { env } : {}),
+      ...(extra?.collectMaxBytes !== undefined ? { collectMaxBytes: extra.collectMaxBytes } : {}),
+    })
+    return { run }
+  } catch (error) {
+    return { failure: error }
+  }
+}
+
+function mapRunFailure(failure: unknown): { code: 'git-unavailable'; detail: string } {
+  const message = failure instanceof Error ? failure.message : String(failure)
+  return { code: 'git-unavailable', detail: message }
+}
+
+/**
+ * Filesystem-only probe for git-repo membership, used when git itself cannot
+ * run (not installed / not on PATH). Walks up from `cwd` looking for a `.git`
+ * entry (a directory in a normal clone, a file in a worktree/submodule). No git
+ * process is spawned, so it works even with git absent; a bounded ancestor walk
+ * guards against pathological depths.
+ */
+async function detectGitRepo(deps: SnapshotDeps, cwd: string): Promise<boolean> {
+  let dir: string
+  try {
+    dir = await deps.fs.realpath(cwd)
+  } catch {
+    dir = cwd
+  }
+  for (let i = 0; i < 100; i++) {
+    try {
+      await deps.fs.stat(join(dir, '.git'))
+      return true
+    } catch {
+      // no `.git` here — ascend
+    }
+    const parent = dirname(dir)
+    if (parent === dir) break
+    dir = parent
+  }
+  return false
+}
+
+/**
+ * Collapse a workspace-resolution failure into the `{ code, message }` shape
+ * the run/query endpoints return. `GitFailure` already carries only endpoint
+ * codes, so no membership test is needed (the previous per-endpoint ternary
+ * that re-listed every code was always true — dead). `detail` becomes message.
+ * `invalid-repo.unverified` is not carried: only the snapshot's failure is a
+ * verdict on a remembered pick, a run/query refusal never retires one.
+ */
+export function mapWorkspaceFailure(
+  failure: GitSnapshotResult & { ok: false },
+): { code: GitErrorCode; message?: string } {
+  const error = failure.error
+  const message = 'detail' in error ? error.detail : undefined
+  return { code: error.code, ...(message !== undefined ? { message } : {}) }
+}
+
+/**
+ * True when `refs/remotes/<remote>/<branch>` resolves and points at the same
+ * commit as HEAD. Local refs only: no fetch, no network. A missing ref or a
+ * failed probe is simply "not a candidate".
+ *
+ * `--max-count=1` caps the symmetric-difference walk at one commit: the two
+ * sides are equal only when both sets are empty, so `0 0` still means "same
+ * tip", while a large diverged history no longer has to be walked to count it.
+ */
+async function probeRemoteBranchAtHead(
+  deps: SnapshotDeps,
+  root: string,
+  remote: string,
+  branch: string,
+): Promise<boolean> {
+  const probe = await runCommand(
+    deps.run,
+    ['git', 'rev-list', '--count', '--left-right', '--max-count=1', '--end-of-options', `refs/remotes/${remote}/${branch}...HEAD`],
+    root,
+    'remote-branch-at-head',
+    deps.signal,
+  )
+  if (!('run' in probe) || probe.run.exitCode !== 0) return false
+  const parts = probe.run.stdout.trim().split(/\s+/)
+  return parts.length === 2 && parts[0] === '0' && parts[1] === '0'
+}
+
+/** Which checkout `root` is, from git's git-dir vs. common-dir answer. A
+ * linked worktree keeps its git dir under the common dir; a primary checkout
+ * and a submodule both point at the same place. A failed probe (timeout,
+ * cancel, non-zero exit, empty output) reuses the last answer for that root;
+ * with none cached the field stays absent, which readers take as `main` — the
+ * naming a host without the field has always produced. */
+function checkoutRoleOf(
+  deps: SnapshotDeps,
+  root: string,
+  res: { run: GitRunResult } | { failure: unknown },
+): 'main' | 'linked' | undefined {
+  const answered = ((): 'main' | 'linked' | undefined => {
+    if (!('run' in res) || res.run.exitCode !== 0 || res.run.cancelled || res.run.timedOut) return undefined
+    const [gitDir = '', commonDir = ''] = res.run.stdout.split('\n').map((line) => line.trim())
+    if (gitDir === '' || commonDir === '') return undefined
+    return samePath(resolve(root, gitDir), resolve(root, commonDir)) ? 'main' : 'linked'
+  })()
+  if (answered === undefined) return deps.checkoutRoles?.get(root)
+  deps.checkoutRoles?.set(root, answered)
+  return answered
+}
+
+/** Produce a full snapshot for a session. */
+export async function snapshotForSession(
+  deps: SnapshotDeps,
+  config: GitPanelConfig,
+  sessionId: string,
+  opts?: { readonly fullChanges?: boolean; readonly repo?: string },
+): Promise<GitSnapshotResult> {
+  // A `fullChanges` request (the client's "expand all") lifts the list cap to
+  // FULL_CHANGES_MAX so a big-but-sane change set arrives complete; everything
+  // else (counts, stats fan-out, status fallback) keeps its normal bounds.
+  const changeLimit = opts?.fullChanges === true ? Math.max(config.maxChanges, FULL_CHANGES_MAX) : config.maxChanges
+  const workspace = await resolveWorkspace(deps, sessionId, opts?.repo, config.codeWorkspace)
+  if (!workspace.ok) {
+    // Every failure carries the appearance preference, so the degraded marker
+    // can pick its style without a snapshot. It only styles — nothing here
+    // hides the marker; the not-a-git-repo member keeps `showInputPill` for
+    // older clients, which decide visibility from that field alone.
+    const failure = workspace.failure
+    if (failure.error.code === 'not-a-git-repo') {
+      return {
+        ok: false,
+        error: { ...failure.error, showInputPill: config.markerStyle !== 'off' },
+        markerStyle: config.markerStyle,
+      }
+    }
+    // git not installed: probe the filesystem for a `.git` so the client knows
+    // whether to show the "git not installed" notice (inside a repo) or degrade
+    // silently to the file browser (outside one). Either way the panel falls
+    // back to file browsing.
+    if (failure.error.code === 'git-unavailable') {
+      const cwd = failure.error.cwd
+      const isGitRepo = cwd !== undefined && cwd !== '' ? await detectGitRepo(deps, cwd) : false
+      return { ok: false, error: { ...failure.error, isGitRepo }, markerStyle: config.markerStyle }
+    }
+    return { ...failure, markerStyle: config.markerStyle }
+  }
+  const root = workspace.root
+
+  const [branchRes, headRes, gitDirsRes, statusRes, aheadBehindRes, lastCommitRes, worktreeNumRes, stagedNumRes, remoteRes] = await Promise.all([
+    runCommand(deps.run, ['git', 'symbolic-ref', '--quiet', '--short', 'HEAD'], root, 'branch', deps.signal),
+    runCommand(deps.run, ['git', 'rev-parse', '--short', 'HEAD'], root, 'head', deps.signal),
+    // A linked worktree's git dir sits under the repository's common dir
+    // (`<main>/.git/worktrees/<id>`); in a primary checkout — and in a
+    // submodule, whose git dir also *is* its common dir — the two agree.
+    runCommand(deps.run, ['git', 'rev-parse', '--git-dir', '--git-common-dir'], root, 'git-dirs', deps.signal),
+    runCommand(deps.run, ['git', 'status', '--porcelain=v1', '-z', '--untracked-files=all'], root, 'status', deps.signal),
+    runCommand(deps.run, ['git', 'rev-list', '--count', '--left-right', '@{upstream}...HEAD'], root, 'aheadBehind', deps.signal),
+    runCommand(deps.run, ['git', 'log', '-1', '--format=%H%x1f%h%x1f%s%x1f%an%x1f%aI'], root, 'lastCommit', deps.signal),
+    runCommand(deps.run, ['git', 'diff', '--numstat'], root, 'numstat-worktree', deps.signal),
+    runCommand(deps.run, ['git', 'diff', '--numstat', '--cached'], root, 'numstat-staged', deps.signal),
+    // `git remote -v` lists every remote's fetch/push URL; parsed into the
+    // primary remote (origin, else the first) for the left-column status bar.
+    runCommand(deps.run, ['git', 'remote', '-v'], root, 'remote', deps.signal),
+  ])
+
+  const branch = 'run' in branchRes && branchRes.run.exitCode === 0 ? branchRes.run.stdout.trim() || null : null
+  const unborn = 'run' in headRes && headRes.run.exitCode !== 0
+  const head = 'run' in headRes && headRes.run.exitCode === 0 ? headRes.run.stdout.trim() || null : null
+  const checkoutRole = checkoutRoleOf(deps, root, gitDirsRes)
+
+  let allChanges: GitChange[] = []
+  let statusLossy = false
+  if ('run' in statusRes && !statusRes.run.timedOut && statusRes.run.exitCode === 0) {
+    statusLossy = statusRes.run.stdoutLossy
+    allChanges = parseStatus(statusRes.run.stdout, { lossy: statusLossy })
+  }
+  // `--untracked-files=all` lifts untracked entries to file level, matching what
+  // `git add` stages and what the changes list renders. An un-ignored build or
+  // deps tree would flood that list (or clip the status stream), so past the list
+  // cap the untracked side falls back to git's collapsed `?? dir/` entries and
+  // the snapshot says so instead of silently truncating.
+  let untrackedCollapsed = false
+  const untrackedEntries = allChanges.filter((c) => c.status === 'untracked')
+  // Only a whole untracked directory folds into one `?? dir/` entry; a flood of
+  // root-level files cannot collapse, so the count branch skips the extra status
+  // run unless some untracked path could belong to such a directory.
+  const collapseCandidate = untrackedEntries.some((c) => c.path.includes('/'))
+  if (statusLossy || (untrackedEntries.length > changeLimit && collapseCandidate)) {
+    const collapsed = await runCommand(deps.run, ['git', 'status', '--porcelain=v1', '-z', '--untracked-files=normal'], root, 'status-collapsed', deps.signal)
+    if ('run' in collapsed && !collapsed.run.timedOut && collapsed.run.exitCode === 0) {
+      statusLossy = collapsed.run.stdoutLossy
+      const list = parseStatus(collapsed.run.stdout, { lossy: statusLossy })
+      untrackedCollapsed = list.some((c) => c.status === 'untracked' && c.isDirectory)
+      allChanges = list
+    }
+  }
+  // Truncated either because the list exceeded the cap or because the status
+  // stream itself was clipped (a lossy read drops the head, so the leading
+  // entries are the ones that go missing). The reason drives the UI wording.
+  const truncated = allChanges.length > changeLimit || statusLossy
+  const truncatedReason: TruncationReason | undefined = statusLossy
+    ? 'lossy'
+    : allChanges.length > changeLimit ? 'cap' : undefined
+  const changes = allChanges.length > changeLimit ? allChanges.slice(0, changeLimit) : allChanges
+
+  // Counts and `dirty` reflect the full change set; only the `changes` list is
+  // bounded. Counting the truncated slice would under-report on large repos.
+  let staged = 0
+  let modified = 0
+  let untracked = 0
+  for (const c of allChanges) {
+    if (c.status === 'untracked') untracked++
+    else if (c.staged) staged++
+    else modified++
+  }
+
+  let ahead = 0
+  let behind = 0
+  // A non-zero exit means `@{upstream}` does not resolve: the branch has no
+  // tracking remote, so ahead/behind are undefined (stay 0) and the sync UI
+  // must not offer a pull.
+  const hasUpstream = 'run' in aheadBehindRes && aheadBehindRes.run.exitCode === 0
+  if (hasUpstream && 'run' in aheadBehindRes) {
+    const parts = aheadBehindRes.run.stdout.trim().split(/\s+/)
+    behind = Number(parts[0]) || 0
+    ahead = Number(parts[1]) || 0
+  }
+
+  const remotes = 'run' in remoteRes && remoteRes.run.exitCode === 0 ? parseFetchRemotes(remoteRes.run.stdout) : []
+  const remote = remotes.find((r) => r.name === 'origin') ?? remotes[0] ?? null
+
+  // A same-named branch already on a remote at HEAD means publishing would push
+  // nothing; only the local tracking config is missing, so the panel can offer
+  // `set-upstream` (a local `git branch --set-upstream-to`) instead. Every
+  // remote is probed, not just the primary one: with `origin` absent from the
+  // remote list, or a branch pushed only to `icode`, the choice still exists.
+  // The probes are local (remote-tracking refs only, no fetch) and only run for
+  // the state that can use them: no upstream, a real branch, a commit.
+  let remoteCandidates: GitRemote[] = []
+  if (!hasUpstream && branch !== null && !unborn && head !== null && isSafeBranchName(branch)) {
+    const probes = await Promise.all(
+      remotes
+        .filter((r) => isSafeRemoteName(r.name))
+        .map(async (r) => ({ remote: r, atHead: await probeRemoteBranchAtHead(deps, root, r.name, branch) })),
+    )
+    remoteCandidates = probes.filter((p) => p.atHead).map((p) => p.remote)
+  }
+  let lastCommit: GitCommit | null = null
+  if ('run' in lastCommitRes && lastCommitRes.run.exitCode === 0) {
+    lastCommit = commitFromFields(lastCommitRes.run.stdout.trim().split('\x1f'))
+  }
+
+  // Worktree statistics fold into the single snapshot (no separate endpoint
+  // fan-out): line counts from the two numstat runs above, untracked lines and
+  // mtimes best-effort, HEAD time from lastCommit.
+  const wt = 'run' in worktreeNumRes && worktreeNumRes.run.exitCode === 0 ? sumNumstat(worktreeNumRes.run.stdout) : { insertions: 0, deletions: 0 }
+  const stg = 'run' in stagedNumRes && stagedNumRes.run.exitCode === 0 ? sumNumstat(stagedNumRes.run.stdout) : { insertions: 0, deletions: 0 }
+  // The two per-file passes below are O(changes) but differ by orders of
+  // magnitude in cost, so they get separate ceilings: mtime (`fs.stat`, cheap)
+  // by total changes, untracked line counts (a git process per file) by the
+  // untracked count. See STATS_FANOUT_LIMIT / UNTRACKED_NUMSTAT_LIMIT.
+  const statsDetailed = allChanges.length <= STATS_FANOUT_LIMIT
+  const untrackedPaths = allChanges.filter((c) => c.status === 'untracked' && !c.isDirectory).map((c) => c.path)
+  const untrackedCountable = untrackedPaths.length <= UNTRACKED_NUMSTAT_LIMIT
+  let untrackedInsertions = 0
+  if (untrackedCountable) {
+    const safeUntracked = untrackedPaths.filter(isSafePath)
+    if (safeUntracked.length > 0) {
+      const perFile = await Promise.all(
+        safeUntracked.map((p) => runCommand(deps.run, ['git', 'diff', '--numstat', '--no-index', '--', '/dev/null', p], root, 'numstat-untracked', deps.signal)),
+      )
+      for (const r of perFile) if ('run' in r) untrackedInsertions += sumNumstat(r.run.stdout).insertions
+    }
+  }
+  const lastChangeAt = statsDetailed ? await maxChangeMtime(deps, root, allChanges) : null
+  const distinct = new Set(allChanges.map((c) => c.path))
+  const stats: WorktreeStats = {
+    fileCount: distinct.size,
+    staged,
+    modified,
+    untracked,
+    insertions: wt.insertions + stg.insertions + untrackedInsertions,
+    deletions: wt.deletions + stg.deletions,
+    lastChangeAt,
+    headCommittedAt: lastCommit?.dateIso ?? null,
+    // Collapsed untracked directories have no per-file line counts and count as
+    // one entry each, so the stats are an explicit lower bound there too.
+    partial: !statsDetailed || !untrackedCountable || untrackedCollapsed,
+  }
+
+  const snapshot: GitSnapshot = {
+    root,
+    branch,
+    ...(checkoutRole !== undefined ? { checkoutRole } : {}),
+    head,
+    unborn,
+    dirty: allChanges.length > 0,
+    staged,
+    modified,
+    untracked,
+    ahead,
+    behind,
+    hasUpstream,
+    remoteCandidates,
+    remote,
+    lastCommit,
+    changes,
+    stats,
+    truncated,
+    ...(truncatedReason !== undefined ? { truncatedReason } : {}),
+    ...(untrackedCollapsed ? { untrackedCollapsed: true as const } : {}),
+    refreshIntervalMs: config.refreshIntervalMs,
+    showInputPill: config.markerStyle !== 'off',
+    markerStyle: config.markerStyle,
+    flowEnabled: config.flowEnabled,
+    defaultDiffView: config.defaultDiffView,
+    changesView: config.changesView,
+    graphStyle: config.graphStyle,
+    fontDelta: config.fontDelta,
+    suggestEnabled: config.suggestEnabled,
+    detectCheckouts: config.detectCheckouts,
+    followSessionCheckout: config.followSessionCheckout,
+    repoLimit: config.repoLimit,
+    filesFollowRepo: config.filesFollowRepo,
+    collapseReposOnPick: config.collapseReposOnPick,
+    allowFileEdit: config.allowFileEdit,
+    compactPackages: config.compactPackages,
+    capabilities: { revDiff: true, pathHistory: true, commitCheckout: true, branchDelete: true, remoteBranchDelete: true, branchCreate: true, branchMerge: true, cherryPick: true, syncMerge: true, flow: true, flowWorktree: true },
+    checkedAt: Date.now(),
+  }
+  return { ok: true, value: { ...snapshot, stateFingerprint: snapshotFingerprint(snapshot) } }
+}
+
+/** Max mtime among changed files (epoch ms), capped for large sets. */
+export async function maxChangeMtime(
+  deps: SnapshotDeps,
+  root: string,
+  changes: readonly GitChange[],
+  cap = 200,
+): Promise<number | null> {
+  let max: number | null = null
+  const slice = changes.slice(0, cap)
+  await Promise.all(slice.map(async (c) => {
+    if (c.isDirectory) return
+    try {
+      const info = await deps.fs.stat(join(root, c.path))
+      if (Number.isFinite(info.mtimeMs)) {
+        max = max === null ? info.mtimeMs : Math.max(max, info.mtimeMs)
+      }
+    } catch {
+      // path gone — skip
+    }
+  }))
+  return max
+}

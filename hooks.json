@@ -1,0 +1,28 @@
+{
+  "agy-git-panel-workspace": {
+    "SessionStart": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./bin/hook-workspace.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreInvocation": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./bin/hook-workspace.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
