@@ -49,6 +49,7 @@ export interface SuggestManager {
   start(req: GitSuggestRequest & { workspace: string }): { jobId: string }
   poll(jobId: string): SuggestJobSnapshot
   cancel(jobId: string): { ok: boolean }
+  generate(req: GitSuggestRequest & { workspace: string }, signal?: AbortSignal): Promise<SuggestJobResult>
 }
 
 /** Fixed, read-only agy flags. `--dangerously-skip-permissions` is never passed. */
@@ -77,7 +78,52 @@ const STDERR_MAX_BYTES = 64 * 1024
 const KILL_GRACE_MS = 500
 const MESSAGE_MAX_CHARS = 200
 
-class AgyUnavailableError extends Error {}
+export interface RunAgyPromptOptions {
+  readonly agyBin: string
+  readonly subprocess: SubprocessLike
+  readonly prompt: string
+  readonly model?: string
+  readonly timeoutSec?: number
+  readonly signal?: AbortSignal
+}
+
+export async function runAgyPrompt(opts: RunAgyPromptOptions): Promise<{ ok: true; text: string } | { ok: false; message: string }> {
+  const flags = opts.timeoutSec !== undefined
+    ? ['--mode', 'plan', '--sandbox', '--disable-slash-commands', '--effort', 'low', '--print-timeout', `${opts.timeoutSec}s`, '--output-format', 'stream-json']
+    : AGY_SUGGEST_FLAGS
+  const model = opts.model !== undefined && opts.model !== '' && opts.model !== AGY_DEFAULT_MODEL ? opts.model : undefined
+  const dir = await mkdtemp(join(tmpdir(), 'agy-git-panel-suggest-'))
+  try {
+    const handle = opts.subprocess.spawn({
+      argv: [opts.agyBin, ...flags, ...(model !== undefined ? ['--model', model] : []), '-p=' + opts.prompt],
+      cwd: dir,
+      env: guardEnv(),
+      stdio: { stdin: 'ignore', stdout: { collect: { maxBytes: STDOUT_MAX_BYTES } }, stderr: { collect: { maxBytes: STDERR_MAX_BYTES } } },
+      graceMs: KILL_GRACE_MS,
+      ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
+    })
+    let outcome: Awaited<typeof handle.done>
+    try {
+      outcome = await handle.done
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code
+      return { ok: false, message: code === 'ENOENT' ? 'agy CLI not found' : `agy CLI failed to start${code !== undefined ? ` (${code})` : ''}` }
+    }
+    if (opts.signal?.aborted === true) return { ok: false, message: 'agy CLI timed out or was cancelled' }
+    const stdout = handle.collected.stdout?.readFrom(0).text ?? ''
+    const stderr = handle.collected.stderr?.readFrom(0).text ?? ''
+    const parsed = parseAgyStreamJson(stdout)
+    if (outcome.exitCode !== 0) {
+      return { ok: false, message: `agy CLI exited with ${outcome.exitCode ?? outcome.signal ?? 'unknown status'}${stderrHint(stderr)}` }
+    }
+    if (parsed.status !== undefined && parsed.status !== 'SUCCESS') {
+      return { ok: false, message: `agy CLI returned status ${parsed.status.slice(0, 40)}${stderrHint(stderr)}` }
+    }
+    return { ok: true, text: parsed.response ?? parsed.text }
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => { /* best effort */ })
+  }
+}
 
 function guardEnv(): Record<string, string | undefined> {
   return { ...process.env, [SUGGEST_ENV_GUARD]: '1' }
@@ -185,44 +231,19 @@ export function createSuggestManager(opts: {
       async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
         const prompt = composePrompt(options)
         hooks.onPrompt(prompt)
-        const fail = (message: string): never => {
-          hooks.onFailure(message)
-          throw new AgyUnavailableError(message)
+        const res = await runAgyPrompt({
+          agyBin,
+          subprocess,
+          prompt,
+          ...(options.model !== '' ? { model: options.model } : {}),
+          ...(options.signal !== undefined ? { signal: options.signal } : {}),
+        })
+        if (!res.ok) {
+          hooks.onFailure(res.message)
+          throw new Error(res.message)
         }
-        const model = options.model !== '' && options.model !== AGY_DEFAULT_MODEL ? options.model : undefined
-        const dir = await mkdtemp(join(tmpdir(), 'agy-git-panel-suggest-'))
-        try {
-          const handle = subprocess.spawn({
-            argv: [agyBin, ...AGY_SUGGEST_FLAGS, ...(model !== undefined ? ['--model', model] : []), '-p=' + prompt],
-            cwd: dir,
-            env: guardEnv(),
-            stdio: { stdin: 'ignore', stdout: { collect: { maxBytes: STDOUT_MAX_BYTES } }, stderr: { collect: { maxBytes: STDERR_MAX_BYTES } } },
-            graceMs: KILL_GRACE_MS,
-            ...(options.signal !== undefined ? { signal: options.signal } : {}),
-          })
-          let outcome: Awaited<typeof handle.done>
-          try {
-            outcome = await handle.done
-          } catch (error) {
-            const code = (error as NodeJS.ErrnoException | undefined)?.code
-            return fail(code === 'ENOENT' ? 'agy CLI not found' : `agy CLI failed to start${code !== undefined ? ` (${code})` : ''}`)
-          }
-          if (options.signal?.aborted === true) return fail('agy CLI timed out or was cancelled')
-          const stdout = handle.collected.stdout?.readFrom(0).text ?? ''
-          const stderr = handle.collected.stderr?.readFrom(0).text ?? ''
-          const parsed = parseAgyStreamJson(stdout)
-          if (outcome.exitCode !== 0) {
-            return fail(`agy CLI exited with ${outcome.exitCode ?? outcome.signal ?? 'unknown status'}${stderrHint(stderr)}`)
-          }
-          if (parsed.status !== undefined && parsed.status !== 'SUCCESS') {
-            return fail(`agy CLI returned status ${parsed.status.slice(0, 40)}${stderrHint(stderr)}`)
-          }
-          const text = parsed.response ?? parsed.text
-          yield { type: 'text-delta', text }
-          yield { type: 'finish', reason: { kind: 'stop' } }
-        } finally {
-          await rm(dir, { recursive: true, force: true }).catch(() => { /* best effort */ })
-        }
+        yield { type: 'text-delta', text: res.text }
+        yield { type: 'finish', reason: { kind: 'stop' } }
       },
     }
   }
@@ -235,14 +256,16 @@ export function createSuggestManager(opts: {
     setTimeout(() => { jobs.delete(jobId) }, JOB_RETENTION_MS).unref()
   }
 
-  async function runJob(jobId: string, job: Job, req: GitSuggestRequest & { workspace: string }): Promise<void> {
+  async function executeSuggest(
+    req: GitSuggestRequest & { workspace: string },
+    signal: AbortSignal,
+  ): Promise<SuggestJobResult> {
     let prompt: string | undefined
     let agyFailure: string | undefined
     try {
       const workspace = typeof req.workspace === 'string' ? req.workspace : ''
       if (workspace === '' || !isAbsolute(workspace)) {
-        finish(jobId, job, 'error', { ok: false, error: { code: 'cwd-unavailable', message: 'workspace must be an absolute path' } })
-        return
+        return { ok: false, error: { code: 'cwd-unavailable', message: 'workspace must be an absolute path' } }
       }
       const base = opts.getConfig()
       const config: GitPanelConfig = { ...base, suggestTimeoutMs: Math.max(base.suggestTimeoutMs, AGY_SUGGEST_TIMEOUT_FLOOR_MS) }
@@ -261,7 +284,7 @@ export function createSuggestManager(opts: {
         codeWorkspaceCache,
         rootCache,
         rootNegCache,
-        signal: job.controller.signal,
+        signal,
         getLlm: () => llm,
         getAgentDefaultModel: () => agentDefault,
       })
@@ -271,34 +294,34 @@ export function createSuggestManager(opts: {
         ...(req.repo !== undefined ? { repo: req.repo } : {}),
       }
       const result = await runSuggest(deps, config, request)
-      if (job.controller.signal.aborted) {
-        finish(jobId, job, 'cancelled', { ok: false, error: { code: 'cancelled' } })
-        return
-      }
-      if (result.ok) {
-        finish(jobId, job, 'done', result)
-        return
-      }
+      if (signal.aborted) return { ok: false, error: { code: 'cancelled' } }
+      if (result.ok) return result
       let error = result.error
       if (prompt !== undefined && (error.code === 'llm-error' || agyFailure !== undefined)) {
         error = { code: 'llm-unavailable', message: agyFailure ?? error.message ?? 'agy CLI unavailable' }
       }
-      finish(jobId, job, error.code === 'cancelled' ? 'cancelled' : 'error', {
+      return {
         ok: false,
         error,
         ...(prompt !== undefined ? { promptPreview: prompt } : {}),
-      })
+      }
     } catch {
-      if (job.controller.signal.aborted) {
-        finish(jobId, job, 'cancelled', { ok: false, error: { code: 'cancelled' } })
-      } else {
-        finish(jobId, job, 'error', {
-          ok: false,
-          error: { code: 'llm-error', message: 'suggest failed unexpectedly' },
-          ...(prompt !== undefined ? { promptPreview: prompt } : {}),
-        })
+      if (signal.aborted) return { ok: false, error: { code: 'cancelled' } }
+      return {
+        ok: false,
+        error: { code: 'llm-error', message: 'suggest failed unexpectedly' },
+        ...(prompt !== undefined ? { promptPreview: prompt } : {}),
       }
     }
+  }
+
+  async function runJob(jobId: string, job: Job, req: GitSuggestRequest & { workspace: string }): Promise<void> {
+    const result = await executeSuggest(req, job.controller.signal)
+    if (result.ok) {
+      finish(jobId, job, 'done', result)
+      return
+    }
+    finish(jobId, job, result.error.code === 'cancelled' ? 'cancelled' : 'error', result)
   }
 
   return {
@@ -334,6 +357,18 @@ export function createSuggestManager(opts: {
       job.controller.abort()
       setTimeout(() => { jobs.delete(jobId) }, JOB_RETENTION_MS).unref()
       return { ok: true }
+    },
+
+    generate(req, signal) {
+      const controller = new AbortController()
+      const onAbort = (): void => controller.abort()
+      if (signal !== undefined) {
+        if (signal.aborted) controller.abort()
+        else signal.addEventListener('abort', onAbort, { once: true })
+      }
+      return executeSuggest(req, controller.signal).finally(() => {
+        signal?.removeEventListener('abort', onAbort)
+      })
     },
   }
 }

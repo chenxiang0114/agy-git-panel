@@ -43,6 +43,7 @@ import { createNodeSubprocess } from './subprocess.js'
 import { createStateStore, type PersistedState } from './state-store.js'
 import { createSnapshotDepsForWorkspace, discoverAgyProjects, readActiveWorkspaceRecord, resolveInitialWorkspace, ROOTS_TIMEOUT_MS } from './workspace.js'
 import { createSuggestManager } from './agy-llm.js'
+import { createSmartSyncManager, type ConflictFileResolver } from './smart-sync.js'
 
 export const APP_URI = 'ui://agy-git-panel/app.html'
 export const APP_MIME = 'text/html;profile=mcp-app'
@@ -51,10 +52,11 @@ export const PANEL_TITLE = 'Git Panel'
 export const SERVER_NAME = 'agy-git-panel'
 export const SERVER_VERSION = '0.1.0'
 
-/** The 13 app-only tools, in registration order (pinned by the stdio test). */
+/** The 16 app-only tools, in registration order (pinned by the stdio test). */
 export const APP_TOOL_NAMES = [
   'app_snapshot', 'app_query', 'app_run', 'app_version', 'app_open_file', 'app_write_file',
   'app_suggest_start', 'app_suggest_poll', 'app_suggest_cancel',
+  'app_smart_sync_start', 'app_smart_sync_poll', 'app_smart_sync_cancel',
   'app_get_state', 'app_save_state', 'app_set_workspace', 'app_list_models',
 ] as const
 
@@ -79,6 +81,7 @@ export interface AgyGitServerOptions {
   readonly agyBin?: string
   readonly subprocess?: SubprocessLike
   readonly rootsTimeoutMs?: number
+  readonly resolveConflictFile?: ConflictFileResolver
 }
 
 export interface AgyGitServer {
@@ -212,6 +215,13 @@ export function createAgyGitServer(opts: AgyGitServerOptions): AgyGitServer {
     agyBin,
     subprocess,
     getConfig: () => config ?? DEFAULT_CONFIG,
+  })
+  const smartSync = createSmartSyncManager({
+    agyBin,
+    subprocess,
+    suggest,
+    getConfig: () => config ?? DEFAULT_CONFIG,
+    ...(opts.resolveConflictFile !== undefined ? { resolveConflictFile: opts.resolveConflictFile } : {}),
   })
 
   // Per-workspace host caches: panels on different workspaces never share them.
@@ -464,6 +474,15 @@ export function createAgyGitServer(opts: AgyGitServerOptions): AgyGitServer {
   appTool('app_suggest_poll', 'Poll an AI commit-message job.', { jobId: z.string().max(128) }, async (args) => suggest.poll(args.jobId))
 
   appTool('app_suggest_cancel', 'Cancel an AI commit-message job.', { jobId: z.string().max(128) }, async (args) => suggest.cancel(args.jobId))
+
+  appTool('app_smart_sync_start', 'Start a one-click AI commit, fetch/pull/conflict-merge, and push job.', { workspace: z.string().max(WORKSPACE_MAX_CHARS) }, async (args) => {
+    await loadConfig()
+    return smartSync.start({ workspace: normalizeWorkspace(args.workspace) })
+  })
+
+  appTool('app_smart_sync_poll', 'Poll a smart sync job.', { jobId: z.string().max(128) }, async (args) => smartSync.poll(args.jobId))
+
+  appTool('app_smart_sync_cancel', 'Cancel a smart sync job.', { jobId: z.string().max(128) }, async (args) => smartSync.cancel(args.jobId))
 
   appTool('app_get_state', 'Persisted panel state plus the hook-recorded active workspace.', {}, async () => {
     const state = remember(await store.load())

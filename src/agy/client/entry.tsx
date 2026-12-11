@@ -21,7 +21,7 @@ import { stashSubTab, type SubTab } from '../../client/jump.js'
 import type { GitKey } from '../../client/locales.js'
 import { hydrateStorage } from './storage-shim.js'
 import { ContextMenuProvider, createContextMenusService, useAgyContextMenu } from './context-menu.js'
-import { createRpcBridge, type AgyProjectItem, type RpcBridge, type SuggestUnavailableInfo } from './rpc-bridge.js'
+import { createRpcBridge, type AgyProjectItem, type RpcBridge, type SmartSyncPhase, type SmartSyncResult, type SuggestUnavailableInfo } from './rpc-bridge.js'
 import { createAgyCtx, pickLocale, type AgyAppFace, type AgyClientCtx } from './agy-ctx.js'
 import { WorkspaceBar, workspaceBarLabels } from './WorkspaceBar.js'
 import { SettingsModal } from './SettingsModal.js'
@@ -151,6 +151,8 @@ const SHELL_CSS = `
 .agy-wsbar__error,.agy-wsbar__dropdown-error{font-size:11px;color:var(--dsw-alias-state-error-primary)}
 .agy-wsbar__error{flex-basis:100%}
 .agy-banner{display:flex;align-items:center;gap:8px;padding:6px 8px;font-size:12px;border-bottom:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-state-warn-primary)}
+.agy-banner--success{color:var(--dsw-alias-state-success-primary)}
+.agy-banner--error{color:var(--dsw-alias-state-error-primary)}
 .agy-banner span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis}
 .agy-modal__backdrop{position:fixed;inset:0;background:rgba(0,0,0,.35);display:flex;align-items:center;justify-content:center;z-index:1000}
 .agy-modal{width:min(520px,calc(100vw - 24px));max-height:calc(100vh - 24px);display:flex;flex-direction:column;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);border:1px solid var(--dsw-alias-border-l2);border-radius:8px;box-shadow:var(--agy-popover-shadow);outline:none}
@@ -179,12 +181,34 @@ const SHELL_TEXT = {
     empty: '尚未选择工作区：点击上方「未选择工作区」输入路径，或从最近工作区中选择。',
     suggestUnavailable: 'AI 提交信息生成不可用（本地 agy CLI 未登录或不可用）',
     sendToChat: '发送到当前对话生成',
+    syncHandoff: '交给当前对话 AI 处理',
+    syncPhases: {
+      inspect: '检查仓库…',
+      suggest: 'AI 生成提交…',
+      commit: '提交变更…',
+      fetch: '拉取远端…',
+      merge: '合并远端…',
+      'resolve-conflicts': 'AI 合并冲突…',
+      push: '推送远端…',
+      done: '同步完成',
+    } as Record<SmartSyncPhase, string>,
     dismiss: '关闭',
   },
   en: {
     empty: 'No workspace selected: click "No workspace selected" above to enter a path, or pick a recent workspace.',
     suggestUnavailable: 'AI commit message unavailable (local agy CLI not signed in or missing)',
     sendToChat: 'Generate in the current chat',
+    syncHandoff: 'Hand off to current chat',
+    syncPhases: {
+      inspect: 'Inspecting…',
+      suggest: 'AI commit…',
+      commit: 'Committing…',
+      fetch: 'Fetching…',
+      merge: 'Merging…',
+      'resolve-conflicts': 'Resolving conflicts…',
+      push: 'Pushing…',
+      done: 'Done',
+    } as Record<SmartSyncPhase, string>,
     dismiss: 'Dismiss',
   },
 }
@@ -217,7 +241,14 @@ function Root({ app, ctx, bridge, t, initial, setCurrentWorkspace, registerBoots
   const [error, setError] = useState('')
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [fallback, setFallback] = useState<SuggestUnavailableInfo | null>(null)
+  const [syncState, setSyncState] = useState<
+    | { readonly status: 'idle' }
+    | { readonly status: 'running'; readonly phase: SmartSyncPhase; readonly detail?: string }
+    | { readonly status: 'done'; readonly result: Extract<SmartSyncResult, { ok: true }> }
+    | { readonly status: 'error'; readonly result: Extract<SmartSyncResult, { ok: false }> }
+  >({ status: 'idle' })
   const viewRef = useRef(view)
+  const syncAbortRef = useRef<AbortController | null>(null)
   const manualSwitchAtRef = useRef(0)
   viewRef.current = view
   setCurrentWorkspace(view.workspace)
@@ -226,6 +257,7 @@ function Root({ app, ctx, bridge, t, initial, setCurrentWorkspace, registerBoots
   const text = locale === 'zh' ? SHELL_TEXT.zh : SHELL_TEXT.en
 
   useEffect(() => bridge.onSuggestUnavailable((info) => setFallback(info)), [bridge])
+  useEffect(() => () => { syncAbortRef.current?.abort() }, [])
 
   const adopt = useCallback((next: WorkspaceView, tab?: SubTab | null) => {
     if (tab !== undefined && tab !== null && next.workspace !== '') stashSubTab(next.workspace, tab)
@@ -349,6 +381,47 @@ function Root({ app, ctx, bridge, t, initial, setCurrentWorkspace, registerBoots
     }
   }, [app, fallback])
 
+  const startSmartSync = useCallback(async () => {
+    const ws = viewRef.current.workspace
+    if (ws === '' || syncAbortRef.current !== null) return
+    const controller = new AbortController()
+    syncAbortRef.current = controller
+    setSyncState({ status: 'running', phase: 'inspect' })
+    try {
+      const res = await bridge.smartSync(ws, {
+        signal: controller.signal,
+        onProgress: (snap) => {
+          setSyncState({ status: 'running', phase: snap.phase, ...(snap.detail !== undefined ? { detail: snap.detail } : {}) })
+        },
+      })
+      if (res.ok) setSyncState({ status: 'done', result: res })
+      else if (res.error.code === 'cancelled') setSyncState({ status: 'idle' })
+      else setSyncState({ status: 'error', result: res })
+      resyncAll()
+    } finally {
+      if (syncAbortRef.current === controller) syncAbortRef.current = null
+    }
+  }, [bridge])
+
+  const cancelSmartSync = useCallback(() => {
+    syncAbortRef.current?.abort()
+  }, [])
+
+  const sendHandoffToChat = useCallback(async () => {
+    if (syncState.status !== 'error' || syncState.result.handoffPrompt === undefined) return
+    try {
+      await app.sendMessage({ role: 'user', content: [{ type: 'text', text: syncState.result.handoffPrompt }] })
+      setSyncState({ status: 'idle' })
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    }
+  }, [app, syncState])
+
+  const syncRunning = syncState.status === 'running'
+  const syncLabel = syncState.status === 'running'
+    ? (syncState.detail !== undefined ? `${text.syncPhases[syncState.phase]} (${syncState.detail})` : text.syncPhases[syncState.phase])
+    : undefined
+
   return (
     <div className="agy-shell">
       <WorkspaceBar
@@ -361,13 +434,37 @@ function Root({ app, ctx, bridge, t, initial, setCurrentWorkspace, registerBoots
         canQuote={caps.updateModelContext}
         canSendMessage={caps.message}
         error={error}
+        syncRunning={syncRunning}
+        {...(syncLabel !== undefined ? { syncLabel } : {})}
         labels={labels}
         onSwitch={(path) => { void switchManually(path) }}
         onTogglePin={() => { void togglePin() }}
         onSendQuotes={() => { void ctx.quotes.sendNow() }}
         onClearQuotes={() => { void ctx.quotes.clear() }}
+        onSmartSync={() => { void startSmartSync() }}
+        onCancelSync={cancelSmartSync}
         onOpenSettings={() => setSettingsOpen(true)}
       />
+      {syncState.status === 'done' ? (
+        <div className="agy-banner agy-banner--success" role="status" data-testid="agy-sync-result">
+          <span title={syncState.result.commitMessage ?? syncState.result.summary}>
+            {syncState.result.summary}
+            {syncState.result.commitMessage !== undefined ? ` — ${syncState.result.commitMessage}` : ''}
+          </span>
+          <button type="button" className="agy-wsbar__btn" onClick={() => setSyncState({ status: 'idle' })}>{text.dismiss}</button>
+        </div>
+      ) : null}
+      {syncState.status === 'error' ? (
+        <div className="agy-banner agy-banner--error" role="alert" data-testid="agy-sync-error">
+          <span title={syncState.result.error.message}>{syncState.result.error.message}</span>
+          {syncState.result.needsAgentHandoff === true && caps.message && syncState.result.handoffPrompt !== undefined ? (
+            <button type="button" className="agy-wsbar__btn agy-wsbar__btn--primary" onClick={() => { void sendHandoffToChat() }} data-testid="agy-sync-handoff">
+              {text.syncHandoff}
+            </button>
+          ) : null}
+          <button type="button" className="agy-wsbar__btn" onClick={() => setSyncState({ status: 'idle' })}>{text.dismiss}</button>
+        </div>
+      ) : null}
       {fallback !== null ? (
         <div className="agy-banner" role="status" data-testid="agy-suggest-fallback">
           <span title={fallback.message}>{text.suggestUnavailable}{fallback.message !== undefined ? `: ${fallback.message}` : ''}</span>

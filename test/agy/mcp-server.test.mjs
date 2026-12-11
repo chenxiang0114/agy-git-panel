@@ -21,6 +21,7 @@ const bin = join(root, 'bin', 'mcp-server.mjs')
 const APP_TOOLS = [
   'app_snapshot', 'app_query', 'app_run', 'app_version', 'app_open_file', 'app_write_file',
   'app_suggest_start', 'app_suggest_poll', 'app_suggest_cancel',
+  'app_smart_sync_start', 'app_smart_sync_poll', 'app_smart_sync_cancel',
   'app_get_state', 'app_save_state', 'app_set_workspace', 'app_list_models',
 ]
 

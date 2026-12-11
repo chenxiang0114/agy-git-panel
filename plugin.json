@@ -1,7 +1,7 @@
 {
   "name": "agy-git-panel",
   "displayName": "Git Panel",
-  "description": "Antigravity IDE-style Git panel (MIT port of dsh-git-panel): branches & commit graph, staging/commit/amend, AI commit via local agy CLI, syntax-highlighted diffs & inline review comments, file browser & CodeMirror editor.",
+  "description": "Antigravity IDE-style Git panel & /git one-click AI sync (MIT port of dsh-git-panel): branches & commit graph, one-click AI commit/pull/conflict-merge/push, syntax-highlighted diffs & inline review comments, file browser & CodeMirror editor.",
   "version": "0.1.0",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

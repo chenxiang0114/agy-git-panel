@@ -160,12 +160,50 @@ export interface SuggestUnavailableInfo {
   readonly promptPreview: string
 }
 
+export type SmartSyncJobStatus = 'running' | 'done' | 'error' | 'cancelled'
+export type SmartSyncPhase = 'inspect' | 'suggest' | 'commit' | 'fetch' | 'merge' | 'resolve-conflicts' | 'push' | 'done'
+
+export type SmartSyncResult =
+  | {
+    readonly ok: true
+    readonly branch: string
+    readonly commitHash?: string
+    readonly commitMessage?: string
+    readonly pulledCommits: number
+    readonly merged: boolean
+    readonly resolvedConflicts: readonly string[]
+    readonly pushed: boolean
+    readonly published: boolean
+    readonly summary: string
+  }
+  | {
+    readonly ok: false
+    readonly phase: SmartSyncPhase
+    readonly error: { readonly code: string; readonly message: string }
+    readonly conflictedFiles?: readonly string[]
+    readonly sensitiveFiles?: readonly string[]
+    readonly committed?: boolean
+    readonly commitHash?: string
+    readonly commitMessage?: string
+    readonly needsAgentHandoff?: boolean
+    readonly handoffPrompt?: string
+  }
+
+export interface SmartSyncJobSnapshot {
+  readonly jobId: string
+  readonly status: SmartSyncJobStatus
+  readonly phase: SmartSyncPhase
+  readonly detail?: string
+  readonly result?: SmartSyncResult
+}
+
 export interface AgyHostBridge {
   readonly queue: RpcConcurrencyQueue
   getState(priority?: RpcPriority): Promise<GetStateResult>
   saveState(patch: { config?: Record<string, unknown>; uiPrefs?: Record<string, unknown>; pinnedWorkspaces?: Record<string, boolean> }): Promise<SaveStateResult>
   setWorkspace(workspace: string, pinned?: boolean): Promise<SetWorkspaceResult>
   listModels(force?: boolean): Promise<ListModelsResult>
+  smartSync(workspace: string, opts?: { signal?: AbortSignal; onProgress?: (snap: SmartSyncJobSnapshot) => void }): Promise<SmartSyncResult>
   /** Resolve a browse-root-relative file to its absolute path without opening it. */
   resolveFile(request: GitOpenFileRequest, signal?: AbortSignal): Promise<GitOpenFileResult>
   /** Notified when a suggest job ends with `llm-unavailable` and a prompt preview. */
@@ -278,12 +316,49 @@ export function createRpcBridge(
     }
   }
 
+  async function smartSync(
+    workspace: string,
+    opts?: { signal?: AbortSignal; onProgress?: (snap: SmartSyncJobSnapshot) => void },
+  ): Promise<SmartSyncResult> {
+    const signal = opts?.signal
+    let jobId: string
+    try {
+      const started = await call<{ jobId?: unknown }>('app_smart_sync_start', { workspace }, 'interactive', signal)
+      if (typeof started.jobId !== 'string') {
+        return { ok: false, phase: 'inspect', error: { code: 'transport', message: 'smart sync job did not start' } }
+      }
+      jobId = started.jobId
+    } catch (error) {
+      const f = failure(error, signal)
+      return { ok: false, phase: 'inspect', error: { code: f.error.code, message: f.error.message ?? 'smart sync start failed' } }
+    }
+    try {
+      for (;;) {
+        await sleep(pollIntervalMs, signal)
+        const snap = await call<SmartSyncJobSnapshot>('app_smart_sync_poll', { jobId }, 'poll', signal)
+        if (snap.status === 'running') {
+          opts?.onProgress?.(snap)
+          continue
+        }
+        return snap.result ?? { ok: false, phase: snap.phase ?? 'inspect', error: { code: 'transport', message: 'smart sync ended without a result' } }
+      }
+    } catch (error) {
+      if (signal?.aborted === true) {
+        void call('app_smart_sync_cancel', { jobId }, 'interactive').catch(() => undefined)
+        return { ok: false, phase: 'inspect', error: { code: 'cancelled', message: 'cancelled' } }
+      }
+      const f = failure(error, signal)
+      return { ok: false, phase: 'inspect', error: { code: f.error.code, message: f.error.message ?? 'smart sync failed' } }
+    }
+  }
+
   return {
     queue,
     snapshot: (request: GitSnapshotRequest, signal?: AbortSignal) => git<GitSnapshotResult>('app_snapshot', request, 'poll', signal) as Promise<GitSnapshotResult>,
     run: (request: GitActionRequest, signal?: AbortSignal) => git<GitActionResult>('app_run', request, 'interactive', signal) as Promise<GitActionResult>,
     query: (request: GitQueryRequest, signal?: AbortSignal) => git<GitQueryResponse>('app_query', request, 'interactive', signal) as Promise<GitQueryResponse>,
     suggest,
+    smartSync,
     version: async (request: GitVersionRequest, signal?: AbortSignal) => {
       try {
         return await call<GitVersionInfo>('app_version', { request }, 'poll', signal)

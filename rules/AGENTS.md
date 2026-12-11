@@ -1,1 +1,2 @@
-当用户提到「打开 Git Panel」「打开 Git 面板」或触发 `/git` 时，立即调用 `agy-git-panel_git-panel` 的 `git_panel_open` 工具并显式传入当前会话工作区的绝对路径 `workspace`（无活跃工作区时传 `{}`），让 Antigravity 直接在右侧边栏弹出。
+- 当用户提到「打开 Git Panel」「打开 Git 面板」「`/git panel`」或「`/git open`」时，立即调用 `agy-git-panel_git-panel` 的 `git_panel_open` 工具并显式传入当前会话工作区的绝对路径 `workspace`（无活跃工作区时传 `{}`），让 Antigravity 直接在右侧边栏弹出。
+- 当用户直接输入 `/git`（或 `/git <补充说明>`）时，按 `git` skill 的默认模式执行「敏感文件检查 → AI 生成提交信息并提交 → 拉取远端更新与自动合并冲突 → 推送远端」。

@@ -22,6 +22,9 @@ export interface WorkspaceBarLabels {
   readonly change: string
   readonly sendQuotes: string
   readonly clearQuotes: string
+  readonly smartSync: string
+  readonly smartSyncTitle: string
+  readonly cancelSync: string
   readonly settings: string
 }
 
@@ -40,6 +43,9 @@ const ZH: WorkspaceBarLabels = {
   change: '切换工作区',
   sendQuotes: '发送引用到对话',
   clearQuotes: '清空引用',
+  smartSync: 'AI 同步',
+  smartSyncTitle: '一键 AI 生成提交信息 → 拉取合并冲突 → 推送远端',
+  cancelSync: '取消',
   settings: '设置',
 }
 
@@ -58,6 +64,9 @@ const EN: WorkspaceBarLabels = {
   change: 'Change workspace',
   sendQuotes: 'Send quotes to chat',
   clearQuotes: 'Clear quotes',
+  smartSync: 'AI Sync',
+  smartSyncTitle: 'One-click AI commit, pull/merge conflicts, and push',
+  cancelSync: 'Cancel',
   settings: 'Settings',
 }
 
@@ -76,11 +85,15 @@ export interface WorkspaceBarProps {
   readonly canSendMessage: boolean
   readonly canQuote: boolean
   readonly error?: string
+  readonly syncRunning?: boolean
+  readonly syncLabel?: string
   readonly labels: WorkspaceBarLabels
   onSwitch(path: string): void
   onTogglePin(): void
   onSendQuotes(): void
   onClearQuotes(): void
+  onSmartSync?(): void
+  onCancelSync?(): void
   onOpenSettings(): void
 }
 
@@ -113,6 +126,20 @@ function ChevronIcon({ open }: { readonly open: boolean }): JSX.Element {
       style={open ? { transform: 'rotate(180deg)' } : undefined}
     >
       <path d="M4.25 6.25 8 10l3.75-3.75" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  )
+}
+
+function SparkleSyncIcon(): JSX.Element {
+  return (
+    <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path
+        d="M8 1.75 9.35 5.4 13 6.75 9.35 8.1 8 11.75 6.65 8.1 3 6.75 6.65 5.4 8 1.75Z"
+        stroke="currentColor"
+        strokeWidth="1.2"
+        strokeLinejoin="round"
+      />
+      <path d="M12.5 10.75v3m-1.5-1.5h3" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
     </svg>
   )
 }
@@ -307,6 +334,46 @@ export function WorkspaceBar(props: WorkspaceBarProps): JSX.Element {
           ) : null}
           <button type="button" className="agy-wsbar__btn" onClick={props.onClearQuotes} data-testid="agy-clear-quotes">{labels.clearQuotes}</button>
         </>
+      ) : null}
+
+      {props.onSmartSync !== undefined ? (
+        props.syncRunning === true ? (
+          <>
+            <button
+              type="button"
+              className="agy-wsbar__btn agy-wsbar__btn--primary"
+              disabled
+              title={labels.smartSyncTitle}
+              data-testid="agy-smart-sync"
+            >
+              <SparkleSyncIcon />
+              <span>{props.syncLabel !== undefined && props.syncLabel !== '' ? props.syncLabel : labels.smartSync}</span>
+            </button>
+            {props.onCancelSync !== undefined ? (
+              <button
+                type="button"
+                className="agy-wsbar__btn"
+                onClick={props.onCancelSync}
+                data-testid="agy-smart-sync-cancel"
+              >
+                {labels.cancelSync}
+              </button>
+            ) : null}
+          </>
+        ) : (
+          <button
+            type="button"
+            className="agy-wsbar__btn agy-wsbar__btn--primary"
+            disabled={props.workspace === ''}
+            title={labels.smartSyncTitle}
+            onClick={props.onSmartSync}
+            data-testid="agy-smart-sync"
+            style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+          >
+            <SparkleSyncIcon />
+            <span>{labels.smartSync}</span>
+          </button>
+        )
       ) : null}
 
       <button

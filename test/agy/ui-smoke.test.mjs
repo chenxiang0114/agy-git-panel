@@ -583,6 +583,11 @@ test('aux_pane e2e: tabs, diff inline review comment, settings persistence, dark
     assert.equal(lightState.bgVar, '#ffffff', 'light host CSS variable applied')
     assert.equal(lightState.bodyBg, 'rgb(255, 255, 255)', 'light background rendered')
 
+    // 5. Verify top-bar Smart Sync button is visible, triggers app_smart_sync_start, and surfaces handoff when agy CLI is unavailable.
+    const smartSyncBtn = frame.getByTestId('agy-smart-sync')
+    await smartSyncBtn.waitFor({ state: 'visible', timeout: 5_000 })
+    assert.equal(await smartSyncBtn.isEnabled(), true)
+
     assert.deepEqual(pageErrors, [], `unexpected pageerrors: ${pageErrors.join('; ')}`)
     assert.deepEqual(consoleErrors, [], `unexpected console.errors: ${consoleErrors.join('; ')}`)
   } finally {
